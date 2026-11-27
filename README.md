@@ -1,0 +1,254 @@
+# Viola-Jones 人脸检测
+
+基于 Viola & Jones, *Robust Real-Time Face Detection*（IJCV 2004）的实现：Haar-like 特征 + 积分图 + AdaBoost + 级联 + 多尺度滑窗。
+
+`src/train.py::main` 已写出训练编排逻辑；其余函数仍为接口占位，当前还不能端到端运行。
+
+## 目录结构
+
+```
+src/
+├── data.py       # 数据加载与样本裁剪
+├── feature.py    # 特征表加载、积分图、特征求值
+├── train.py      # 单层 AdaBoost、级联训练、负样本收集
+├── detect.py     # 模型加载、多尺度检测、NMS
+└── evaluate.py   # 框匹配、检出率/误检率、ROC
+scripts/
+└── prepare_features.py   # 离线生成特征表
+data/                      # 训练/验证/测试数据
+model/                     # 模型产物（与 src 同级）
+cache/                     # 可重建的中间产物（特征表等）
+```
+
+## 快速开始
+
+1. **准备数据**：人脸图片及标注、无脸图片、验证集、测试集。正样本统一缩放到 24×24；初始负样本从无脸图随机采样。
+2. **生成特征表**：训练前运行一次
+   ```bash
+   python scripts/prepare_features.py
+   ```
+3. **配置**：`train.feature_table_path` 和 `detector.feature_table_path` 指向同一张特征表；`output_model` 默认为 `model/cascade.npz`，建议显式写出。
+4. **训练**：
+   ```python
+   from src.train import main
+   main(config)
+   ```
+5. **评估 / 预测**：`src/evaluate.py::main`、`src/detect.py::main`。
+
+## 文件与模型路径
+
+项目根目录固定使用以下目录（均与 `src/` 同级）：
+
+```
+data/                      # 训练/验证/测试数据
+model/                     # 最终模型与训练产物
+cache/                     # 可重建的中间产物
+```
+
+模型路径约定：
+
+- 最终级联模型固定为 `model/cascade.npz`。
+- 训练配置的 `output_model` 省略时默认使用 `model/cascade.npz`；建议显式写出。
+- `save_cascade` 负责在保存前创建 `model/` 目录。
+- 检测和评估用 `load_cascade` 从同一路径加载。
+- 模型文件不保存尺度参数；特征表单独放在 `cache/feature_table.npz`。
+- 不要把模型放到 `src/`、项目根目录或 `models/`（复数）。
+
+## 特征表与 `prepare_features.py`
+
+`prepare_features.py` 是**自包含的离线预处理脚本**，不导入 `src.feature`，也不会被训练或检测自动调用。它只生成文件产物：
+
+```
+prepare_features.py
+  → enumerate_features(24)   # 脚本内部
+  → save_feature_table(...)       # 脚本内部
+  → cache/feature_table.npz
+        │
+        ├─ train.main 通过 feature_table_path 读取
+        └─ detect.scan_image 通过 feature_table_path 读取
+```
+
+特征表只存几何信息：每个特征的 2~4 个矩形、矩形角点、白区/灰区符号，特征 ID 为下标。**不存特征值**；训练和检测时现场用积分图计算。
+
+特征表同时保存 `base_size`、`version`、`feature_count`、`sha256`；训练和检测加载时校验，避免 24×24 特征表配 32×32 模型。
+
+`feature` 模块只保留 `load_feature_table`、`load_feature_table_metadata` 和运行时求值函数，不负责枚举或保存。
+
+如果训练时找不到该文件，`feature.load_feature_table` 会失败，所以必须先运行预处理脚本。
+
+## 整体流程
+
+### 训练
+
+1. **数据准备**
+   - 正样本：按标注裁剪、留余量、缩放到 24×24。
+   - 初始负样本：无脸图随机位置/尺度采样 24×24。
+   - 验证集用于阈值校准和整体评估；测试集只用于最终评估。
+   - 单独保留无脸图池，供 hard negative 挖掘。
+
+2. **特征几何**
+   - 在 24×24 内枚举所有 Haar-like 特征，保存特征表。
+   - 训练、检测、评估共用同一份表。
+
+3. **特征求值**
+   - 每个 24×24 patch 算两张积分图：原图和平方图。
+   - 特征值 = 白区像素和 − 灰区像素和，再除以窗口标准差。
+   - 训练阶段 window_scale=1；特征值组成 `样本×参与训练的特征数` 矩阵。
+   - 全量 162,336 特征 × 万级样本过大；训练配置用 `training_feature_count` 选择特征子集，矩阵只保留该子集。
+
+4. **单层 AdaBoost**
+   - 每轮选加权误差最小的“单特征 + 极性 + 阈值”弱分类器。
+   - 更新样本权重，多轮后加权投票成一个 stage。
+   - 默认 stage 阈值为 `0.5 × Σalpha`，之后在验证集上调整。
+
+5. **级联训练**
+   - 负样本集初始化为初始负样本。
+   - 每层：组装“正样本 + 当前负样本” → 训练 stage → 追加到 cascade → 验证集调阈值 → 逐窗口评估检出率/误检率（不做 NMS）。
+   - 该层误检不达标：增加弱分类器数量，丢掉该层重训。
+   - 总误检不达标：挖 hard negatives，更新负样本集，继续下一层。
+   - 正样本固定；每层都是新的 AdaBoost；前几层训练好后不再修改。
+
+6. **Hard negative**
+   - 当前 cascade 在无脸图上多尺度扫描，取通过全部层的误检窗口。
+   - 裁剪并缩放到 24×24，去重、限量，作为下一层负样本。
+   - 负样本可替换或与旧负样本合并；单次训练可只放内存。
+
+7. **停止与保存**
+   - 总误检达标或达到最大层数时停止。
+   - 保存 `base_size`、特征表版本/特征数/哈希、各层特征/阈值/alpha/stage 阈值。
+   - 不保存检测时的尺度参数（`scale_mode`、`scale_step`、`step_base_pixels` 等）。
+
+### 预测
+
+1. 加载 cascade 和特征表，读入灰度图。
+2. 计算原图积分图和平方积分图。
+3. 生成尺度序列（如 1、1.25、1.5625…），窗口大小 `24 × window_scale`，步长随 window_scale 放大。
+4. 两种尺度策略二选一：
+   - **缩放检测器**：图不动，特征坐标乘 window_scale，特征值除以 `window_scale² × 标准差`。
+   - **图像金字塔**：逐层缩小图像，窗口固定 24×24，框映射回原图。
+5. 级联逐层判断，任一层拒绝立即丢弃；每层返回分数，最后一层分数用于 ROC 和 NMS。
+6. 按分数和 IoU 合并重叠框，输出最终结果。
+
+预测需要模型 + 特征表，不依赖训练代码。32×32、64×64 只是不同 window_scale 下的窗口，不是三个模型。
+
+### 评估
+
+评估分两种口径：
+
+- 训练侧：`evaluate_cascade_per_window` 用 `scan_image` 的原始窗口逐窗口统计，误检率是 `FP / windows_scanned`，用于阈值校准和级联目标。
+- 测试侧：`evaluate_detector` 用 `detect_image`（含 NMS）输出每图检测结果，再统计检出率和 ROC。
+
+### 模块边界
+
+| 模块 | 职责 | 依赖 |
+|---|---|---|
+| `data` | 图像、样本、验证/测试集、裁剪缩放 | 无 |
+| `feature` | 特征表加载、积分图、特征求值 | 无 |
+| `detect` | 模型加载、多尺度扫描、级联判断、NMS | `data`、`feature` |
+| `train` | 数据组装、AdaBoost、级联训练、负样本池 | `data`、`feature`、`detect`、`evaluate` |
+| `evaluate` | 测试集评估、匹配、ROC | `data`、`detect` |
+
+- `data` 无状态，不持有负样本池。
+- `detect` 不依赖训练代码；`evaluate` 不依赖 `train`。
+- 训练可以调用检测做验证和挖负样本，反向不允许。
+
+## 函数参考
+
+### `src/feature.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `integral_images` | 原图/平方积分图 | 训练每 patch；检测整图或每层 | `image` → `(integral, squared_integral)` |
+| `load_feature_table` | 加载特征表 | 训练开始；检测扫描前 | `path` → `feature_table` |
+| `load_feature_table_metadata` | 读取特征表元数据 | 加载特征表后校验 | `path` → `{version, base_size, feature_count, sha256}` |
+| `raw_feature_value` | 单特征原始值 | `normalized_feature_values` 内部 | `integral, feature_table, window_x, window_y, window_scale` → 原始值 |
+| `normalized_feature_values` | 批量归一化特征值 | 训练建矩阵；检测窗口 | `feature_table, feature_ids, integral, squared_integral, window_x, window_y, window_scale` → 一维数组 |
+
+### `src/data.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `load_image` | 读灰度图 | 预测 | `path` → `image` |
+| `load_training_data` | 加载训练数据 | 训练开始 | `config` → `positives, initial_negatives, validation_set, nonface_images` |
+| `load_test_set` | 加载测试集 | 评估 | `config` → `test_set` |
+| `crop_resize` | 裁剪并缩放 | 数据准备；挖负样本 | `image, box, size` → `patch` |
+
+### `src/train.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `train_stage` | 训练单层 AdaBoost | 每层训练/重训 | `feature_matrix, labels, weak_classifier_count, feature_ids` → `stage` |
+| `collect_hard_negatives` | 挖误检负样本 | 每层后总误检未达标 | `cascade, nonface_images, detector_config, hard_negative_batch_limit` → `patches` |
+| `save_cascade` | 保存模型 | 训练结束 | `cascade, path` → 文件 |
+| `main` | 训练主循环 | 入口 | `config` → 文件 |
+
+### `src/detect.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `load_cascade` | 加载模型并校验元数据 | 检测、评估 | `path` → `cascade` |
+| `cascade_score` | 逐层级联判断并返回分数 | `scan_image` 每窗口 | `cascade, feature_evaluator` → `(accepted, score)` |
+| `scan_image` | 多尺度扫描 | `detect_image`；挖负样本 | `image, cascade, config` → `ScanResult(boxes, windows_scanned)` |
+| `detect_image` | scan_image + NMS | 用户检测；评估 | `image, cascade, config` → 最终框列表 |
+| `main` | 预测入口 | 入口 | 配置 → 结果 |
+
+### `src/evaluate.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `match_image_detections` | 检测框与真值匹配 | 两个评估函数内部 | `detections, ground_truth, iou_threshold` → `MatchResult` |
+| `evaluate_cascade_per_window` | 训练侧逐窗口评估 | 训练/校准/挖负样本 | `cascade, dataset, detector_config` → `Evaluation`（检出率/逐窗口误检率/误检数/窗口数） |
+| `evaluate_detector` | 测试侧每图评估 | 评估入口 | `cascade, dataset, detector_config` → `(detection_rate, false_positive_count, detections_by_image)` |
+| `compute_roc` | ROC 曲线 | 评估入口 | `detections_by_image, ground_truth_by_image, false_positive_counts` → ROC 数据 |
+| `main` | 评估入口 | 入口 | 配置 → 指标 |
+
+### `scripts/prepare_features.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `enumerate_features` | 枚举全部特征矩形 | 脚本内部，预处理一次 | `base_size` → `feature_table` |
+| `save_feature_table` | 保存特征表 + 元数据 | 脚本内部，枚举之后 | `feature_table, path, base_size` → 文件 |
+| `main` | 预处理入口 | 训练前一次 | `base_size=24, output_path=...` → 文件 |
+
+## 性能与向量化
+
+- **积分图**：每张图只算一次，矩形和用四个角点；平方积分图用 int64/float64。
+- **特征枚举**：离线一次，特征表用紧凑数组，不在训练/检测时重复枚举。
+- **特征求值**：批量计算，用高级索引读取角点；训练用 `training_feature_count` 控制列数，必要时再按样本/特征分块；检测只算当前层需要的特征；窗口标准差每窗口只算一次。
+- **AdaBoost**：按特征排序 + 前缀和找阈值；排序索引复用；权重和投票向量化；正样本特征值缓存。
+- **检测**：整图积分图复用；级联早停；`scan_image` 统计 `windows_scanned`；NMS 用分数和向量化 IoU 矩阵。
+- **内存**：图像 uint8、特征矩阵 float32；全量 162,336 特征 × 万级样本约 9.3 GiB，不能直接全量 `np.stack`；不要落盘特征值矩阵；hard negatives 去重限量。
+- **避免**：每窗口重建积分图、逐像素 Python 循环、每轮重算特征值、检测时先算全部特征。
+
+## 训练配置
+
+```python
+config = {
+    "data": {...},
+    "train": {...},
+    "detector": {...},
+    "output_model": "model/cascade.npz",
+}
+```
+
+`train` 关键项：`feature_table_path`、`base_size`、`training_feature_count`（默认 40000）、`target_false_positive_rate_per_window`、`per_stage_false_positive_target`、`per_stage_detection_target`、`maximum_stage_count`、`initial_weak_classifier_count`、`maximum_weak_classifier_count`、`weak_classifier_step`、`hard_negative_batch_limit`、`negative_update_mode`、`negative_pool_limit`、`calibration_iterations`、`initial_false_positive_rate_per_window`。
+
+`detector` 关键项：`scale_mode`（`detector_scaling`/`image_pyramid`）、`scale_step`、`step_base_pixels`、`min_window_pixels`、`max_window_pixels`、`iou_threshold`、`feature_table_path`。
+
+**评估口径**：训练侧用 `evaluate_cascade_per_window`，误检率是 `FP / windows_scanned`，用于阈值校准和级联目标；测试侧用 `evaluate_detector`（含 NMS）返回每图指标。两种口径不要混用。
+
+## 实现顺序
+
+1. `scripts/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`
+2. `feature.integral_images`
+3. `feature.raw_feature_value`、`feature.normalized_feature_values`
+4. `data` 四个函数
+5. `train.train_stage`、`train.collect_hard_negatives`
+6. `detect.load_cascade`、`cascade_score`、`scan_image`、`detect_image`
+7. `evaluate.match_image_detections`、`evaluate_cascade_per_window`、`evaluate_detector`、`compute_roc`
+8. `train.save_cascade`、各模块 `main`
+
+两条边界始终成立：
+
+- 特征表只存几何，特征值现场算。
+- 训练是单尺度的；尺度只出现在检测、验证和负样本收集中。
