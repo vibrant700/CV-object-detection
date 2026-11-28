@@ -5,6 +5,8 @@
 
 from dataclasses import dataclass
 
+from . import data, detect
+
 
 @dataclass
 class MatchResult:
@@ -74,13 +76,14 @@ def evaluate_detector(cascade, dataset, detector_config):
 
 
 def compute_roc(detections_by_image, ground_truth_by_image,
-                false_positive_counts):
+                false_positive_counts, iou_threshold=0.5):
     """计算 ROC 曲线。
 
     输入：
         detections_by_image: 按图分组的带分数检测框。
         ground_truth_by_image: 按图分组的真值框。
         false_positive_counts: 需要报告的误检数序列。
+        iou_threshold: 匹配 IoU 阈值。
     输出：
         ROC 数据，包含每个误检数下的检出率。
     说明：

@@ -9,13 +9,7 @@ main 是训练编排；其余函数为接口占位。
 
 import numpy as np
 
-try:
-    from . import data, detect, evaluate, feature
-except ImportError:  # 允许直接运行 python src/train.py
-    import data
-    import detect
-    import evaluate
-    import feature
+from . import data, detect, evaluate, feature
 
 
 def train_stage(feature_matrix, labels, weak_classifier_count, feature_ids):
@@ -88,121 +82,39 @@ def main(config):
            - 未达标则调用 collect_hard_negatives 更新负样本池；
         4. 调用 save_cascade 保存模型。
     """
+    # 1. 读取训练与检测配置
+    train_cfg = config["train"]
+    detector_cfg = dict(config["detector"])
+    feature_table_path = train_cfg["feature_table_path"]
+    detector_cfg.setdefault("feature_table_path", feature_table_path)
 
-    def patch_values(patch):
-        """单个 24×24 patch 在训练特征子集上的特征值，window_scale=1。"""
-        integral, squared_integral = feature.integral_images(patch)
-        return np.asarray(
-            feature.normalized_feature_values(
-                feature_table,
-                training_feature_ids,
-                integral,
-                squared_integral,
-                0,
-                0,
-                1.0,
-            ),
-            dtype=np.float32,
-        )
-
-    def evaluate_current():
-        """逐窗口评估当前级联，返回 (detection_rate, false_positive_rate)。"""
-        evaluation = evaluate.evaluate_cascade_per_window(
-            cascade, validation_set, detector_config
-        )
-        return (
-            evaluation.detection_rate,
-            evaluation.false_positive_rate_per_window,
-        )
-
-    def calibrate_stage(stage, target_detection_rate):
-        """在验证集上二分搜索 stage 阈值，使累计检出率达到目标。"""
-        default_threshold = float(stage["stage_threshold"])
-        stage["stage_threshold"] = default_threshold
-        detection_rate, _ = evaluate_current()
-        if detection_rate >= target_detection_rate:
-            return
-
-        low_threshold, high_threshold = 0.0, default_threshold
-        best_threshold = 0.0
-        for _ in range(calibration_iterations):
-            middle_threshold = (low_threshold + high_threshold) / 2.0
-            stage["stage_threshold"] = middle_threshold
-            detection_rate, _ = evaluate_current()
-            if detection_rate >= target_detection_rate:
-                best_threshold = middle_threshold
-                low_threshold = middle_threshold
-            else:
-                high_threshold = middle_threshold
-        stage["stage_threshold"] = best_threshold
-
-    # 读取配置
-    data_config = config["data"]
-    train_config = dict(config["train"])
-    detector_config = dict(config["detector"])
-
-    feature_table_path = train_config["feature_table_path"]
-    detector_config.setdefault("feature_table_path", feature_table_path)
-
-    base_size = int(train_config.get("base_size", 24))
-    training_feature_count = max(
-        1, int(train_config.get("training_feature_count", 40000))
-    )
-    target_false_positive_rate_per_window = float(
-        train_config["target_false_positive_rate_per_window"]
-    )
-    per_stage_false_positive_target = float(
-        train_config["per_stage_false_positive_target"]
-    )
-    per_stage_detection_target = float(
-        train_config["per_stage_detection_target"]
-    )
-    maximum_stage_count = int(train_config.get("maximum_stage_count", 38))
-    initial_weak_classifier_count = max(
-        1, int(train_config.get("initial_weak_classifier_count", 2))
-    )
-    maximum_weak_classifier_count = max(
-        initial_weak_classifier_count,
-        int(train_config.get("maximum_weak_classifier_count", 200)),
-    )
-    weak_classifier_step = max(
-        1, int(train_config.get("weak_classifier_step", 10))
-    )
-    hard_negative_batch_limit = int(
-        train_config.get("hard_negative_batch_limit", 6000)
-    )
-    negative_update_mode = train_config.get("negative_update_mode", "replace")
-    negative_pool_limit = int(
-        train_config.get("negative_pool_limit", 20000)
-    )
-    calibration_iterations = int(
-        train_config.get("calibration_iterations", 12)
-    )
-    initial_false_positive_rate_per_window = float(
-        train_config.get("initial_false_positive_rate_per_window", 1.0)
-    )
+    base_size = int(train_cfg.get("base_size", 24))
+    training_feature_count = int(train_cfg.get("training_feature_count", 40000))
+    target_fpr = float(train_cfg["target_false_positive_rate_per_window"])
+    stage_fpr_target = float(train_cfg["per_stage_false_positive_target"])
+    stage_dr_target = float(train_cfg["per_stage_detection_target"])
+    max_stages = int(train_cfg.get("maximum_stage_count", 38))
+    init_weak = int(train_cfg.get("initial_weak_classifier_count", 2))
+    max_weak = int(train_cfg.get("maximum_weak_classifier_count", 200))
+    weak_step = int(train_cfg.get("weak_classifier_step", 10))
+    hard_neg_limit = int(train_cfg.get("hard_negative_batch_limit", 6000))
+    neg_update_mode = train_cfg.get("negative_update_mode", "replace")
+    neg_pool_limit = int(train_cfg.get("negative_pool_limit", 20000))
+    calib_iters = int(train_cfg.get("calibration_iterations", 12))
+    prev_fpr = float(train_cfg.get("initial_false_positive_rate_per_window", 1.0))
     output_model_path = config.get("output_model", "model/cascade.npz")
 
-    # 加载数据与派生状态
-    positives, initial_negatives, validation_set, nonface_images = (
-        data.load_training_data(data_config)
-    )
+    # 2. 加载数据、特征表与元数据，挑选训练特征子集
+    positives, initial_negatives, validation_set, nonface_images = data.load_training_data(config["data"])
     feature_table = feature.load_feature_table(feature_table_path)
     metadata = feature.load_feature_table_metadata(feature_table_path)
-    if metadata["base_size"] is not None and metadata["base_size"] != base_size:
-        raise ValueError(
-            f"特征表 base_size={metadata['base_size']} 与配置 "
-            f"base_size={base_size} 不一致"
-        )
 
-    all_feature_ids = list(range(len(feature_table)))
-    if training_feature_count >= len(all_feature_ids):
-        training_feature_ids = all_feature_ids
+    total_features = len(feature_table)
+    if training_feature_count >= total_features:
+        training_feature_ids = list(range(total_features))
     else:
-        step = len(all_feature_ids) / training_feature_count
-        training_feature_ids = [
-            int(index * step) for index in range(training_feature_count)
-        ]
+        step = total_features / training_feature_count
+        training_feature_ids = [int(i * step) for i in range(training_feature_count)]
 
     cascade = {
         "base_size": base_size,
@@ -212,94 +124,74 @@ def main(config):
         "stages": [],
     }
 
-    if not positives:
-        raise ValueError("positives 不能为空")
+    def patch_values(patch):
+        ii, sq = feature.integral_images(patch)
+        return feature.normalized_feature_values(
+            feature_table, training_feature_ids, ii, sq, 0, 0, 1.0, base_size=base_size
+        )
 
-    # 正样本固定，特征值只算一次，后续每层复用。
-    positive_matrix = np.stack([patch_values(patch) for patch in positives])
+    def evaluate_current():
+        ev = evaluate.evaluate_cascade_per_window(cascade, validation_set, detector_cfg)
+        return ev.detection_rate, ev.false_positive_rate_per_window
+
+    def calibrate_stage(stage, target_dr):
+        """二分搜索当前层阈值，使验证集累计检出率达到 target_dr。"""
+        high = float(stage["stage_threshold"])
+        dr, fpr = evaluate_current()
+        if dr >= target_dr:
+            return dr, fpr
+
+        low, best_thr = 0.0, 0.0
+        for _ in range(calib_iters):
+            mid = (low + high) / 2.0
+            stage["stage_threshold"] = mid
+            dr, _ = evaluate_current()
+            if dr >= target_dr:
+                best_thr, low = mid, mid
+            else:
+                high = mid
+        stage["stage_threshold"] = best_thr
+        return evaluate_current()
+
+    # 3. 预计算固定的正样本特征矩阵，初始化负样本池
+    positive_matrix = np.stack([patch_values(p) for p in positives])
     positive_labels = np.ones(len(positives), dtype=np.int32)
-
     negatives = list(initial_negatives)
 
-    false_positive_rate = float("inf")
-    detection_rate = 1.0
-    previous_false_positive_rate = initial_false_positive_rate_per_window
-    previous_detection_rate = 1.0
-
-    while (
-        false_positive_rate > target_false_positive_rate_per_window
-        and len(cascade["stages"]) < maximum_stage_count
-    ):
-        if negatives:
-            negative_matrix = np.stack(
-                [patch_values(patch) for patch in negatives]
-            )
-        else:
-            raise ValueError("负样本集不能为空")
-
+    # 4. 级联外层循环：逐层训练 stage、校准阈值、挖掘 hard negatives
+    fpr, prev_dr = float("inf"), 1.0
+    while fpr > target_fpr and len(cascade["stages"]) < max_stages:
+        negative_matrix = np.stack([patch_values(p) for p in negatives])
         feature_matrix = np.vstack([positive_matrix, negative_matrix])
-        labels = np.concatenate(
-            [
-                positive_labels,
-                np.zeros(len(negatives), dtype=np.int32),
-            ]
-        )
+        labels = np.concatenate([positive_labels, np.zeros(len(negatives), dtype=np.int32)])
 
-        # 内层：逐步增加弱分类器数量，直到该层误检率达到目标。
-        weak_classifier_count = initial_weak_classifier_count
+        # 4.1 内层循环：逐步增加弱分类器数量，直到该层检出率与误检率同时达标
+        weak_count = init_weak
         while True:
-            stage = train_stage(
-                feature_matrix,
-                labels,
-                weak_classifier_count,
-                training_feature_ids,
-            )
+            stage = train_stage(feature_matrix, labels, weak_count, training_feature_ids)
             cascade["stages"].append(stage)
+            dr, fpr = calibrate_stage(stage, stage_dr_target * prev_dr)
 
-            calibrate_stage(
-                stage,
-                per_stage_detection_target * previous_detection_rate,
-            )
-            detection_rate, false_positive_rate = evaluate_current()
-
-            if (
-                false_positive_rate
-                <= per_stage_false_positive_target * previous_false_positive_rate
-                and detection_rate
-                >= per_stage_detection_target * previous_detection_rate
-            ):
+            if fpr <= stage_fpr_target * prev_fpr and dr >= stage_dr_target * prev_dr:
                 break
-
-            if weak_classifier_count >= maximum_weak_classifier_count:
+            if weak_count >= max_weak:
                 raise RuntimeError("当前层无法同时达到误检率和检出率目标")
 
-            # 当前层不达标，丢掉并加特征重训这一层；前几层保持不变。
             cascade["stages"].pop()
-            weak_classifier_count = min(
-                weak_classifier_count + weak_classifier_step,
-                maximum_weak_classifier_count,
-            )
+            weak_count = min(weak_count + weak_step, max_weak)
 
-        previous_false_positive_rate = false_positive_rate
-        previous_detection_rate = detection_rate
-
-        if false_positive_rate <= target_false_positive_rate_per_window:
+        prev_fpr, prev_dr = fpr, dr
+        if fpr <= target_fpr:
             break
 
-        new_negatives = collect_hard_negatives(
-            cascade,
-            nonface_images,
-            detector_config,
-            hard_negative_batch_limit,
-        )
+        # 4.2 用当前级联在无脸图上挖掘 hard negatives，更新负样本池
+        new_negatives = collect_hard_negatives(cascade, nonface_images, detector_cfg, hard_neg_limit)
         if not new_negatives:
             break
-
-        if negative_update_mode == "merge":
-            negatives = (
-                negatives + list(new_negatives)
-            )[-negative_pool_limit:]
+        if neg_update_mode == "merge":
+            negatives = (negatives + new_negatives)[-neg_pool_limit:]
         else:
-            negatives = list(new_negatives)
+            negatives = new_negatives
 
+    # 5. 保存最终级联模型
     save_cascade(cascade, output_model_path)

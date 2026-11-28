@@ -77,12 +77,10 @@ def load_feature_table_metadata(path):
     with np.load(path) as data:
         files = set(data.files)
         return {
-            "version": str(data["version"]) if "version" in files else "0",
-            "base_size": int(data["base_size"]) if "base_size" in files else None,
-            "feature_count": (
-                int(data["feature_count"]) if "feature_count" in files else None
-            ),
-            "sha256": str(data["sha256"]) if "sha256" in files else None,
+            "version": str(data["version"].item()) if "version" in files else "0",
+            "base_size": int(data["base_size"].item()) if "base_size" in files else None,
+            "feature_count": int(data["feature_count"].item()) if "feature_count" in files else None,
+            "sha256": str(data["sha256"].item()) if "sha256" in files else None,
         }
 
 
@@ -104,7 +102,7 @@ def raw_feature_value(integral, feature_table, window_x, window_y,
 
 def normalized_feature_values(feature_table, feature_ids, integral,
                               squared_integral, window_x, window_y,
-                              window_scale):
+                              window_scale, base_size=24):
     """计算指定特征的归一化值。
 
     输入：

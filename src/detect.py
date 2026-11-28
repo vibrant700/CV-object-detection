@@ -1,15 +1,16 @@
 """预测代码：加载级联模型，做多尺度检测。
 
 框表示：box = (x, y, w, h, score)，坐标均为原图坐标。
-检测配置包含 scale_mode（detector_scaling / image_pyramid）、scale_step、
-step_base_pixels、min_window_pixels、max_window_pixels、feature_table_path
-和 iou_threshold。
+检测配置包含 scale_step、step_base_pixels、min_window_pixels、
+max_window_pixels、feature_table_path 和 iou_threshold。
 
 特征由 feature 计算；图像由 data 加载。
 这是系统中唯一的多尺度实现；训练验证和 negative 收集都调用它。
 """
 
 from dataclasses import dataclass
+
+from . import data, feature
 
 
 @dataclass
@@ -20,11 +21,12 @@ class ScanResult:
     windows_scanned: int
 
 
-def load_cascade(path):
+def load_cascade(path, feature_table_path=None):
     """加载级联模型。
 
     输入：
         path: 模型文件路径。
+        feature_table_path: 可选特征表路径，用于校验元数据。
     输出：
         级联模型，包含 base_size、特征表版本/哈希、各层参数和阈值。
     说明：
@@ -53,22 +55,20 @@ def cascade_score(cascade, feature_evaluator):
 
 
 def scan_image(image, cascade, config):
-    """多尺度扫描，返回原始候选框和扫描窗口数。
+    """多尺度扫描（参考 OpenCV 图像金字塔实现），返回原始候选框和扫描窗口数。
 
     输入：
         image: 原始灰度图。
         cascade: 级联模型。
-        config: 检测配置；scale_mode 决定使用缩放检测器或图像金字塔。
+        config: 检测配置。
     输出：
         ScanResult：
         boxes 为原图坐标的 (x, y, w, h, score) 列表，未做 NMS；
         windows_scanned 为本次扫描评估的窗口总数。
     说明：
-        缩放检测器：整图一张积分图，窗口为 24×window_scale，
-        特征坐标乘 window_scale，值除以 window_scale²·std；
-        图像金字塔：逐层缩小图像，窗口固定 24×24，框再映射回原图。
-        两种模式都通过 feature.normalized_feature_values 现场求值，
-        并调用 cascade_score 判断。
+        参考 OpenCV CascadeClassifier::detectMultiScale：
+        按 scale_step 逐层缩小图像，每层重建积分图并以固定 base_size×base_size
+        窗口滑窗（window_scale=1.0），通过级联后再将框映射回原图坐标。
     """
     pass
 
