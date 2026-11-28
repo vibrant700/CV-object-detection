@@ -2,7 +2,7 @@
 
 基于 Viola & Jones, *Robust Real-Time Face Detection*（IJCV 2004）的实现：Haar-like 特征 + 积分图 + AdaBoost + 级联 + 多尺度滑窗。
 
-`src/train.py::main` 已写出训练编排逻辑；其余函数仍为接口占位，当前还不能端到端运行。
+`scripts/prepare_features.py`、`src/feature.py` 的积分图与特征表加载以及 `src/train.py::main` 已实现；其余函数仍为接口占位，当前还不能端到端运行。
 
 ## 目录结构
 
@@ -116,20 +116,19 @@ prepare_features.py
 7. **停止与保存**
    - 总误检达标或达到最大层数时停止。
    - 保存 `base_size`、特征表版本/特征数/哈希、各层特征/阈值/alpha/stage 阈值。
-   - 不保存检测时的尺度参数（`scale_mode`、`scale_step`、`step_base_pixels` 等）。
+   - 不保存检测时的尺度参数（`scale_step`、`step_base_pixels` 等）。
 
 ### 预测
 
 1. 加载 cascade 和特征表，读入灰度图。
-2. 计算原图积分图和平方积分图。
-3. 生成尺度序列（如 1、1.25、1.5625…），窗口大小 `24 × window_scale`，步长随 window_scale 放大。
-4. 两种尺度策略二选一：
-   - **缩放检测器**：图不动，特征坐标乘 window_scale，特征值除以 `window_scale² × 标准差`。
-   - **图像金字塔**：逐层缩小图像，窗口固定 24×24，框映射回原图。
-5. 级联逐层判断，任一层拒绝立即丢弃；每层返回分数，最后一层分数用于 ROC 和 NMS。
-6. 按分数和 IoU 合并重叠框，输出最终结果。
+2. 生成尺度序列（如 1、1.25、1.5625…），参考 OpenCV `CascadeClassifier::detectMultiScale` 采用**图像金字塔**策略：
+   - 逐层按缩放倍数缩小图像，每层重新计算原图积分图和平方积分图。
+   - 窗口固定为 `base_size × base_size`（默认 24×24，`window_scale=1.0`），以 `step_base_pixels` 步长滑窗。
+   - 级联逐层判断，任一层拒绝立即丢弃；每层返回分数，最后一层分数用于 ROC 和 NMS。
+   - 通过级联的窗口按当前缩放倍数映射回原图坐标。
+3. 按分数和 IoU 做 NMS 合并重叠框，输出最终结果。
 
-预测需要模型 + 特征表，不依赖训练代码。32×32、64×64 只是不同 window_scale 下的窗口，不是三个模型。
+预测需要模型 + 特征表，不依赖训练代码。不同大小的人脸都通过图像金字塔缩放到 24×24 检测，不需要训练多个模型。
 
 ### 评估
 
@@ -162,7 +161,7 @@ prepare_features.py
 | `load_feature_table` | 加载特征表 | 训练开始；检测扫描前 | `path` → `feature_table` |
 | `load_feature_table_metadata` | 读取特征表元数据 | 加载特征表后校验 | `path` → `{version, base_size, feature_count, sha256}` |
 | `raw_feature_value` | 单特征原始值 | `normalized_feature_values` 内部 | `integral, feature_table, window_x, window_y, window_scale` → 原始值 |
-| `normalized_feature_values` | 批量归一化特征值 | 训练建矩阵；检测窗口 | `feature_table, feature_ids, integral, squared_integral, window_x, window_y, window_scale` → 一维数组 |
+| `normalized_feature_values` | 批量归一化特征值 | 训练建矩阵；检测窗口 | `feature_table, feature_ids, integral, squared_integral, window_x, window_y, window_scale, base_size=24` → 一维数组 |
 
 ### `src/data.py`
 
@@ -186,7 +185,7 @@ prepare_features.py
 
 | 函数 | 作用 | 调用时机 | 输入 → 输出 |
 |---|---|---|---|
-| `load_cascade` | 加载模型并校验元数据 | 检测、评估 | `path` → `cascade` |
+| `load_cascade` | 加载模型 | 检测、评估 | `path` → `cascade` |
 | `cascade_score` | 逐层级联判断并返回分数 | `scan_image` 每窗口 | `cascade, feature_evaluator` → `(accepted, score)` |
 | `scan_image` | 多尺度扫描 | `detect_image`；挖负样本 | `image, cascade, config` → `ScanResult(boxes, windows_scanned)` |
 | `detect_image` | scan_image + NMS | 用户检测；评估 | `image, cascade, config` → 最终框列表 |
@@ -199,7 +198,7 @@ prepare_features.py
 | `match_image_detections` | 检测框与真值匹配 | 两个评估函数内部 | `detections, ground_truth, iou_threshold` → `MatchResult` |
 | `evaluate_cascade_per_window` | 训练侧逐窗口评估 | 训练/校准/挖负样本 | `cascade, dataset, detector_config` → `Evaluation`（检出率/逐窗口误检率/误检数/窗口数） |
 | `evaluate_detector` | 测试侧每图评估 | 评估入口 | `cascade, dataset, detector_config` → `(detection_rate, false_positive_count, detections_by_image)` |
-| `compute_roc` | ROC 曲线 | 评估入口 | `detections_by_image, ground_truth_by_image, false_positive_counts` → ROC 数据 |
+| `compute_roc` | ROC 曲线 | 评估入口 | `detections_by_image, ground_truth_by_image, false_positive_counts, iou_threshold=0.5` → ROC 数据 |
 | `main` | 评估入口 | 入口 | 配置 → 指标 |
 
 ### `scripts/prepare_features.py`
@@ -233,14 +232,14 @@ config = {
 
 `train` 关键项：`feature_table_path`、`base_size`、`training_feature_count`（默认 40000）、`target_false_positive_rate_per_window`、`per_stage_false_positive_target`、`per_stage_detection_target`、`maximum_stage_count`、`initial_weak_classifier_count`、`maximum_weak_classifier_count`、`weak_classifier_step`、`hard_negative_batch_limit`、`negative_update_mode`、`negative_pool_limit`、`calibration_iterations`、`initial_false_positive_rate_per_window`。
 
-`detector` 关键项：`scale_mode`（`detector_scaling`/`image_pyramid`）、`scale_step`、`step_base_pixels`、`min_window_pixels`、`max_window_pixels`、`iou_threshold`、`feature_table_path`。
+`detector` 关键项：`scale_step`、`step_base_pixels`、`min_window_pixels`、`max_window_pixels`、`iou_threshold`（NMS 阈值）、`match_iou_threshold`（评估真值匹配阈值）、`feature_table_path`。
 
 **评估口径**：训练侧用 `evaluate_cascade_per_window`，误检率是 `FP / windows_scanned`，用于阈值校准和级联目标；测试侧用 `evaluate_detector`（含 NMS）返回每图指标。两种口径不要混用。
 
 ## 实现顺序
 
-1. `scripts/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`
-2. `feature.integral_images`
+1. ~~`scripts/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`~~（已完成）
+2. ~~`feature.integral_images`~~（已完成）
 3. `feature.raw_feature_value`、`feature.normalized_feature_values`
 4. `data` 四个函数
 5. `train.train_stage`、`train.collect_hard_negatives`

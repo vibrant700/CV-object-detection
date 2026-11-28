@@ -1,0 +1,48 @@
+{
+  "data": {
+    "face_dir": "data/faces",
+    "nonface_dir": "data/nonfaces",
+    "annotations_path": "data/annotations.json",
+    "base_size": 24,
+    "initial_negative_count": 1000,
+    "val_ratio": 0.2,
+    "seed": 42
+  },
+  "test_data": {
+    "face_dir": "data/test/faces",
+    "nonface_dir": "data/test/nonfaces",
+    "annotations_path": "data/test/annotations.json"
+  },
+  "train": {
+    "feature_table_path": "cache/feature_table.npz",
+    "base_size": 24,
+    "training_feature_count": 40000,
+    "target_false_positive_rate_per_window": 0.0001,
+    "per_stage_false_positive_target": 0.5,
+    "per_stage_detection_target": 0.99,
+    "maximum_stage_count": 20,
+    "initial_weak_classifier_count": 2,
+    "maximum_weak_classifier_count": 200,
+    "weak_classifier_step": 10,
+    "hard_negative_batch_limit": 2000,
+    "negative_update_mode": "replace",
+    "negative_pool_limit": 10000,
+    "calibration_iterations": 12,
+    "initial_false_positive_rate_per_window": 1.0
+  },
+  "detector": {
+    "feature_table_path": "cache/feature_table.npz",
+    "scale_step": 1.25,
+    "step_base_pixels": 2.0,
+    "min_window_pixels": 24,
+    "iou_threshold": 0.3,
+    "match_iou_threshold": 0.5
+  },
+  "detect": {
+    "image_path": "data/test.jpg"
+  },
+  "evaluate": {
+    "false_positive_counts": [0, 5, 10, 25, 50]
+  },
+  "output_model": "model/cascade.npz"
+}
