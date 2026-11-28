@@ -7,13 +7,15 @@
 main 是训练编排；其余函数为接口占位。
 """
 
+from pathlib import Path
+
 import numpy as np
 
 from . import data, detect, evaluate, feature
 
 
 def train_stage(feature_matrix, labels, weak_classifier_count, feature_ids):
-    """训练单层 AdaBoost（占位）。
+    """训练单层 AdaBoost
 
     输入：
         feature_matrix: 形状为 (样本数, 参与训练的特征数) 的特征值矩阵。
@@ -24,12 +26,160 @@ def train_stage(feature_matrix, labels, weak_classifier_count, feature_ids):
         stage 结构，包含全局 feature_ids、polarities、thresholds、alphas、
         stage_threshold。
     """
-    pass
+    feature_matrix = np.asarray(feature_matrix, dtype=np.float32)
+    labels = np.asarray(labels)
+    feature_ids = np.asarray(feature_ids, dtype=np.int64)
+
+    n_samples, n_features = feature_matrix.shape
+    if len(feature_ids) != n_features:
+        raise ValueError("feature_ids 的长度必须等于特征矩阵的列数")
+    if weak_classifier_count < 1:
+        raise ValueError("weak_classifier_count 必须为正数")
+
+    positive = labels == 1
+    n_positives = int(positive.sum())
+    n_negatives = n_samples - n_positives
+    if n_positives == 0 or n_negatives == 0:
+        raise ValueError("正负样本都必须非空")
+
+    # 每块的元素数控制在一百万左右，避免一次物化 N×F 的中间数组
+    chunk_size = max(1, 1000000 // max(1, n_samples))
+
+    # 1. 每个特征只排序一次，M 轮弱分类器复用排序结果
+    order = np.empty((n_samples, n_features), dtype=np.int32)
+    for start in range(0, n_features, chunk_size):
+        end = min(start + chunk_size, n_features)
+        order[:, start:end] = np.argsort(feature_matrix[:, start:end], axis=0)
+
+    # 2. 初始权重：正负样本各占总权重的一半
+    weights = np.where(positive, 0.5 / n_positives, 0.5 / n_negatives)
+
+    selected_columns = []
+    polarities = []
+    thresholds = []
+    alphas = []
+
+    # 3. 逐轮学习一个弱分类器
+    for _ in range(weak_classifier_count):
+        weights /= weights.sum()
+
+        best_error = np.inf
+        best_column = -1
+        best_polarity = 0
+        best_threshold = 0.0
+
+        # 3.1 分块扫描所有特征，避免一次物化 N×F 的中间数组
+        for start in range(0, n_features, chunk_size):
+            end = min(start + chunk_size, n_features)
+            width = end - start
+            local = np.arange(width)
+
+            ord_c = order[:, start:end]
+            values = np.take_along_axis(feature_matrix[:, start:end], ord_c, axis=0)
+            sorted_weights = weights[ord_c]
+            sorted_positive = positive[ord_c]
+
+            # 3.2 排序后的加权前缀和
+            cumulative_positive = np.cumsum(sorted_weights * sorted_positive, axis=0)
+            cumulative_negative = np.cumsum(sorted_weights * ~sorted_positive, axis=0)
+            total_positive = cumulative_positive[-1]
+            total_negative = cumulative_negative[-1]
+
+            zeros = np.zeros((1, width))
+            cumulative_positive = np.vstack([zeros, cumulative_positive])
+            cumulative_negative = np.vstack([zeros, cumulative_negative])
+
+            # 3.3 两种极性的加权错误
+            #     +1：左侧判正、右侧判负  → 左负 + 右正
+            #     -1：左侧判负、右侧判正  → 左正 + 右负
+            error_positive = cumulative_negative[:-1] + (
+                total_positive - cumulative_positive[:-1]
+            )
+            error_negative = cumulative_positive[:-1] + (
+                total_negative - cumulative_negative[:-1]
+            )
+
+            # 3.4 只保留 v[k] < v[k+1] 的切分点。
+            #     polarity=+1 用上界 v[k+1] 作阈值，
+            #     polarity=-1 用下界 v[k] 作阈值，
+            #     避免 float32 中点舍入后落回端点导致严格不等式失效。
+            valid = np.vstack(
+                [
+                    np.ones((1, width), dtype=bool),
+                    values[:-1] < values[1:],
+                ]
+            )
+            threshold_positive = np.vstack(
+                [
+                    np.full((1, width), -np.inf, dtype=np.float32),
+                    values[1:],
+                ]
+            )
+            threshold_negative = np.vstack(
+                [
+                    np.full((1, width), -np.inf, dtype=np.float32),
+                    values[:-1],
+                ]
+            )
+
+            error_positive = np.where(valid, error_positive, np.inf)
+            error_negative = np.where(valid, error_negative, np.inf)
+
+            rows_positive = np.argmin(error_positive, axis=0)
+            rows_negative = np.argmin(error_negative, axis=0)
+            errors_positive = error_positive[rows_positive, local]
+            errors_negative = error_negative[rows_negative, local]
+
+            choose_positive = errors_positive <= errors_negative
+            chunk_errors = np.where(choose_positive, errors_positive, errors_negative)
+            chunk_polarities = np.where(choose_positive, 1, -1)
+            chunk_thresholds = np.where(
+                choose_positive,
+                threshold_positive[rows_positive, local],
+                threshold_negative[rows_negative, local],
+            )
+
+            j = int(np.argmin(chunk_errors))
+            if chunk_errors[j] < best_error:
+                best_error = float(chunk_errors[j])
+                best_column = start + j
+                best_polarity = int(chunk_polarities[j])
+                best_threshold = float(chunk_thresholds[j])
+
+        # 3.5 由加权错误计算投票权重 alpha
+        error = float(np.clip(best_error, 1e-12, 1.0 - 1e-12))
+        alpha = 0.5 * float(np.log((1.0 - error) / error))
+
+        selected_columns.append(best_column)
+        polarities.append(best_polarity)
+        thresholds.append(best_threshold)
+        alphas.append(alpha)
+
+        # 3.6 更新样本权重：分错的样本权重变大
+        values = feature_matrix[:, best_column]
+        predictions = best_polarity * values < best_polarity * best_threshold
+        signed_labels = np.where(positive, 1.0, -1.0)
+        weights *= np.exp(-alpha * signed_labels * (2.0 * predictions - 1.0))
+
+    selected_columns = np.asarray(selected_columns, dtype=np.int64)
+    alphas = np.asarray(alphas, dtype=np.float32)
+
+    return {
+        "feature_ids": feature_ids[selected_columns],
+        "polarities": np.asarray(polarities, dtype=np.int8),
+        "thresholds": np.asarray(thresholds, dtype=np.float32),
+        "alphas": alphas,
+        "stage_threshold": float(0.5 * np.sum(alphas)),
+    }
 
 
-def collect_hard_negatives(cascade, nonface_images, detector_config,
-                           hard_negative_batch_limit):
-    """收集当前级联的 hard negatives（占位）。
+def collect_hard_negatives(
+    cascade,
+    nonface_images,
+    detector_config,
+    hard_negative_batch_limit,
+):
+    """收集当前级联的 hard negatives
 
     输入：
         cascade: 当前级联模型。
@@ -42,11 +192,34 @@ def collect_hard_negatives(cascade, nonface_images, detector_config,
         调用 detect.scan_image，使用返回的原始框（不做 NMS），
         窗口可能是 24×window_scale，裁剪后 resize 到 24×24。
     """
-    pass
+    base_size = int(cascade["base_size"])
+    patches = []
+    seen = set()
+    for image in nonface_images:
+        scan = detect.scan_image(image, cascade, detector_config)
+        for x, y, w, h, _score in scan.boxes:
+            # 对范围做保证,不满足的直接舍弃
+            x1, y1 = max(0, int(x)), max(0, int(y))
+            x2 = min(image.shape[1], int(x + w))
+            y2 = min(image.shape[0], int(y + h))
+            if x2 <= x1 or y2 <= y1:
+                continue
+            # 裁剪图像
+            patch = data.crop_resize(image, (x1, y1, x2 - x1, y2 - y1), base_size)
+            # 进行去重
+            key = patch.tobytes()
+            if key in seen:
+                continue
+            seen.add(key)
+            patches.append(patch)
+            # 若达到上限则提前停止
+            if len(patches) >= hard_negative_batch_limit:
+                return patches
+    return patches
 
 
 def save_cascade(cascade, path):
-    """保存训练产出的级联模型（占位）。
+    """保存训练产出的级联模型
 
     输入：
         cascade: 训练好的级联模型。
@@ -58,7 +231,29 @@ def save_cascade(cascade, path):
         保存 base_size、特征表版本/哈希、各层参数和阈值；
         与 detect.load_cascade 使用同一格式。
     """
-    pass
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    stages = cascade["stages"]
+    arrays = {
+        "stage_count": np.int64(len(stages)),
+        "base_size": np.int32(cascade["base_size"]),
+        "feature_table_version": np.array(cascade["feature_table_version"]),
+        "feature_table_feature_count": np.int64(cascade["feature_table_feature_count"]),
+        "feature_table_sha256": np.array(cascade["feature_table_sha256"]),
+    }
+    for i, stage in enumerate(stages):
+        arrays[f"stage_{i}_feature_ids"] = np.asarray(
+            stage["feature_ids"], dtype=np.int64
+        )
+        arrays[f"stage_{i}_polarities"] = np.asarray(stage["polarities"], dtype=np.int8)
+        arrays[f"stage_{i}_thresholds"] = np.asarray(
+            stage["thresholds"], dtype=np.float32
+        )
+        arrays[f"stage_{i}_alphas"] = np.asarray(stage["alphas"], dtype=np.float32)
+        arrays[f"stage_{i}_threshold"] = np.float64(stage["stage_threshold"])
+
+    np.savez_compressed(path, **arrays)
 
 
 def main(config):
@@ -105,7 +300,9 @@ def main(config):
     output_model_path = config.get("output_model", "model/cascade.npz")
 
     # 2. 加载数据、特征表与元数据，挑选训练特征子集
-    positives, initial_negatives, validation_set, nonface_images = data.load_training_data(config["data"])
+    positives, initial_negatives, validation_set, nonface_images = (
+        data.load_training_data(config["data"])
+    )
     feature_table = feature.load_feature_table(feature_table_path)
     metadata = feature.load_feature_table_metadata(feature_table_path)
 
@@ -163,12 +360,16 @@ def main(config):
     while fpr > target_fpr and len(cascade["stages"]) < max_stages:
         negative_matrix = np.stack([patch_values(p) for p in negatives])
         feature_matrix = np.vstack([positive_matrix, negative_matrix])
-        labels = np.concatenate([positive_labels, np.zeros(len(negatives), dtype=np.int32)])
+        labels = np.concatenate(
+            [positive_labels, np.zeros(len(negatives), dtype=np.int32)]
+        )
 
         # 4.1 内层循环：逐步增加弱分类器数量，直到该层检出率与误检率同时达标
         weak_count = init_weak
         while True:
-            stage = train_stage(feature_matrix, labels, weak_count, training_feature_ids)
+            stage = train_stage(
+                feature_matrix, labels, weak_count, training_feature_ids
+            )
             cascade["stages"].append(stage)
             dr, fpr = calibrate_stage(stage, stage_dr_target * prev_dr)
 
@@ -185,7 +386,9 @@ def main(config):
             break
 
         # 4.2 用当前级联在无脸图上挖掘 hard negatives，更新负样本池
-        new_negatives = collect_hard_negatives(cascade, nonface_images, detector_cfg, hard_neg_limit)
+        new_negatives = collect_hard_negatives(
+            cascade, nonface_images, detector_cfg, hard_neg_limit
+        )
         if not new_negatives:
             break
         if neg_update_mode == "merge":
