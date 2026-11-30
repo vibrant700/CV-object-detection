@@ -1,31 +1,17 @@
-"""特征表预处理脚本（自包含）。
-
-枚举所有 Haar-like 特征的矩形角点，保存到与 src 同级的 cache 目录。
-不导入 src.feature；不计算、不保存任何特征值。
-
-输出格式与 src.feature.load_feature_table / load_feature_table_metadata 对应。
-"""
 
 import hashlib
 from pathlib import Path
 
 import numpy as np
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BASE_SIZE = 24
 OUTPUT_PATH = PROJECT_ROOT / "cache" / "feature_table.npz"
 FORMAT_VERSION = "1"
 
 
 def enumerate_features(base_size=24):
-    """枚举所有 Haar-like 特征的矩形角点。
 
-    输入：
-        base_size: 基窗口边长，默认 24。
-    输出：
-        特征表（列表），每项为 {"rects": [...], "signs": [...]}；
-        特征 ID 就是它在表中的下标。
-    """
     base_size = int(base_size)
     feature_table = []
 
@@ -143,15 +129,7 @@ def enumerate_features(base_size=24):
 
 
 def save_feature_table(feature_table, path, base_size=24):
-    """保存特征表及其元数据。
 
-    输入：
-        feature_table: enumerate_features 返回的特征表。
-        path: 输出文件路径。
-        base_size: 基窗口边长，默认 24。
-    输出：
-        无（写入磁盘）。
-    """
     offsets = np.zeros(len(feature_table) + 1, dtype=np.int64)
     rects = []
     signs = []
@@ -181,14 +159,7 @@ def save_feature_table(feature_table, path, base_size=24):
 
 
 def main(base_size=BASE_SIZE, output_path=OUTPUT_PATH):
-    """预处理入口。
 
-    输入：
-        base_size: 基窗口边长，默认 BASE_SIZE。
-        output_path: 输出路径，默认 cache/feature_table.npz。
-    输出：
-        无（写入特征表）。
-    """
     output_path = Path(output_path)
     feature_table = enumerate_features(base_size)
     output_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,10 +1,10 @@
 {
   "data": {
+    "cbcl_train_dir": "data/cbcl/train",
     "face_dir": "data/faces",
     "nonface_dir": "data/nonfaces",
     "annotations_path": "data/annotations.json",
     "base_size": 24,
-    "initial_negative_count": 1000,
     "val_ratio": 0.2,
     "seed": 42
   },
@@ -42,6 +42,7 @@
     "image_path": "data/test.jpg"
   },
   "evaluate": {
+    "cbcl_test_dir": "data/cbcl/test",
     "false_positive_counts": [0, 5, 10, 25, 50]
   },
   "output_model": "model/cascade.npz"
