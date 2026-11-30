@@ -2,7 +2,7 @@
 
 基于 Viola & Jones, *Robust Real-Time Face Detection*（IJCV 2004）的实现：Haar-like 特征 + 积分图 + AdaBoost + 级联 + 多尺度滑窗。
 
-`scripts/prepare_features.py`、`src/feature.py` 的积分图与特征表加载以及 `src/train.py::main` 已实现；其余函数仍为接口占位，当前还不能端到端运行。
+`scripts/data/` 提供数据准备脚本，`src/feature.py` 提供训练和检测共用的 Haar 特征求值。
 
 ## 目录结构
 
@@ -14,26 +14,39 @@ src/
 ├── detect.py     # 模型加载、多尺度检测、NMS
 └── evaluate.py   # 框匹配、检出率/误检率、ROC
 scripts/
-└── prepare_features.py   # 离线生成特征表
+├── data/
+│   └── prepare_cbcl.py
+└── features/
+    └── prepare_features.py   # 离线生成特征表
 data/                      # 训练/验证/测试数据
 model/                     # 模型产物（与 src 同级）
 cache/                     # 可重建的中间产物（特征表等）
 ```
 
+## 目的
+
+准备 CBCL 训练窗口、论文使用的 MIT + CMU 正脸测试集，以及 Haar 特征表。以下命令在仓库根目录执行。
+
+1. 安装依赖。`python -m pip install numpy pillow`
+2. 将 CBCL 的 `face.train.tar.gz` 和 `face.test.tar.gz` 放入 `data/raw/`，生成 24×24 PNG。`python scripts/data/prepare_cbcl.py`
+3. 下载论文使用的 MIT + CMU 正脸测试图和关键点标注，放入 `data/raw/`。[CMU 下载页](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)
+4. 仓库已包含 Haar 特征表。需要重建时运行 `python scripts/features/prepare_features.py`。
+
 ## 快速开始
 
-1. **准备数据**：人脸图片及标注、无脸图片、验证集、测试集。正样本统一缩放到 24×24；初始负样本从无脸图随机采样。
-2. **生成特征表**：训练前运行一次
-   ```bash
-   python scripts/prepare_features.py
-   ```
-3. **配置**：`train.feature_table_path` 和 `detector.feature_table_path` 指向同一张特征表；`output_model` 默认为 `model/cascade.npz`，建议显式写出。
-4. **训练**：
+1. 按上面的步骤准备数据和特征表。
+2. **配置**：`train.feature_table_path` 和 `detector.feature_table_path` 指向同一张特征表；`output_model` 默认为 `model/cascade.npz`，建议显式写出。
+
+   **先检查 `config.json` 里的路径。** 按默认目录放数据时可以直接用。文件放在其他位置时，请把对应项改成自己的路径。相对路径以运行命令的目录为准，建议从仓库根目录运行。
+   - **训练数据** `data.cbcl_train_dir` 指向处理后的 CBCL `train/`。`data.face_dir`、`data.nonface_dir`、`data.annotations_path` 指向级联校准和难负样本挖掘所需的整图及标注，训练时也会读取它们。
+   - **测试数据** `evaluate.cbcl_test_dir` 指向 CBCL `test/`。`test_data` 下的 `face_dir`、`nonface_dir`、`annotations_path` 用于整图评估。MIT + CMU 的原始关键点标注需先转换为矩形框 JSON，再配置到 `test_data`。
+   - **模型与预测** 特征表或模型存放位置变动时，更新两处 `feature_table_path` 和 `output_model`。单图预测前，把 `detect.image_path` 改成自己的图片路径。
+3. **训练**：
    ```python
    from src.train import main
    main(config)
    ```
-5. **评估 / 预测**：`src/evaluate.py::main`、`src/detect.py::main`。
+4. **评估 / 预测**：`src/evaluate.py::main`、`src/detect.py::main`。
 
 ## 文件与模型路径
 
@@ -74,7 +87,6 @@ prepare_features.py
 
 `feature` 模块只保留 `load_feature_table`、`load_feature_table_metadata` 和运行时求值函数，不负责枚举或保存。
 
-如果训练时找不到该文件，`feature.load_feature_table` 会失败，所以必须先运行预处理脚本。
 
 ## 整体流程
 
@@ -201,7 +213,7 @@ prepare_features.py
 | `compute_roc` | ROC 曲线 | 评估入口 | `detections_by_image, ground_truth_by_image, false_positive_counts, iou_threshold=0.5` → ROC 数据 |
 | `main` | 评估入口 | 入口 | 配置 → 指标 |
 
-### `scripts/prepare_features.py`
+### `scripts/features/prepare_features.py`
 
 | 函数 | 作用 | 调用时机 | 输入 → 输出 |
 |---|---|---|---|
@@ -238,7 +250,7 @@ config = {
 
 ## 实现顺序
 
-1. ~~`scripts/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`~~（已完成）
+1. ~~`scripts/features/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`~~（已完成）
 2. ~~`feature.integral_images`~~（已完成）
 3. `feature.raw_feature_value`、`feature.normalized_feature_values`
 4. `data` 四个函数

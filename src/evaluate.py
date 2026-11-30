@@ -3,13 +3,14 @@
 数据由 data 提供，检测由 detect 提供；本模块不依赖 train。
 """
 
+import argparse
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from . import data, detect
+from . import data, detect, feature
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
 
@@ -251,11 +252,33 @@ def compute_roc(detections_by_image, ground_truth_by_image,
 # 五、评估总入口
 
 
-def main():
+def evaluate_cbcl(cascade, split_dir, feature_table_path):
+    """对每张 CBCL 测试图打一次级联分数，统计窗口级检出率和误报率。"""
+    base_size = cascade["base_size"]
+    positives, negatives = data.load_cbcl_patches(split_dir, base_size)
+    feature_table = feature.load_feature_table(feature_table_path)
+
+    def accepts(patch):
+        integral, squared = feature.integral_images(patch)
+        accepted, _ = detect.cascade_score(
+            cascade,
+            lambda ids: feature.normalized_feature_values(
+                feature_table, ids, integral, squared, 0, 0, 1.0, base_size=base_size
+            ),
+        )
+        return accepted
+
+    true_positives = sum(map(accepts, positives))
+    false_positives = sum(map(accepts, negatives))
+    return Evaluation(true_positives / len(positives), false_positives / len(negatives),
+                      false_positives, len(positives) + len(negatives))
+
+
+def main(cbcl=False):
     """评估入口。
 
     输入：
-        无函数参数；从配置读取模型路径、测试集和检测配置。
+        cbcl 为真时评估 CBCL 窗口，否则评估带框的整图数据。
     输出：
         无（保存指标和 ROC 数据）。
     说明：
@@ -265,13 +288,21 @@ def main():
     # 1. 从项目根目录的 config.json 读取模型、测试集和检测配置
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     model_path = config["output_model"]
-    test_config = config["test_data"]
     detector_config = config["detector"]
+    cascade = detect.load_cascade(model_path)
+    if cbcl:
+        result = evaluate_cbcl(cascade, config["evaluate"]["cbcl_test_dir"],
+                               detector_config["feature_table_path"])
+        print(f"CBCL 检出率: {result.detection_rate:.4f}, "
+              f"误报率: {result.false_positive_rate_per_window:.4f}, "
+              f"误报数: {result.false_positive_count}, 窗口数: {result.windows_scanned}")
+        return
+
+    test_config = config["test_data"]
     fp_targets = config["evaluate"]["false_positive_counts"]
 
     # 2. 加载测试集与模型，执行每图评估
     test_set = data.load_test_set(test_config)
-    cascade = detect.load_cascade(model_path)
     detection_rate, false_positive_count, detections_by_image = evaluate_detector(
         cascade, test_set, detector_config
     )
@@ -288,3 +319,9 @@ def main():
     )
     print(f"检出率: {detection_rate:.4f}, 误检数: {false_positive_count}")
     print(f"ROC ({roc['false_positive_counts']}): {roc['detection_rates']}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="评估已训练的人脸级联模型")
+    parser.add_argument("--cbcl", action="store_true", help="评估 CBCL 官方测试窗口")
+    main(cbcl=parser.parse_args().cbcl)

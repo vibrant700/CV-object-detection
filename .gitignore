@@ -1,3 +1,5 @@
 .vscode
 reference/
 __pycache__/
+/data/
+/docs/
