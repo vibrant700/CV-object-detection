@@ -3,7 +3,9 @@
     "train_dir": "data/train",
     "base_size": 24,
     "val_ratio": 0.2,
-    "seed": 42
+    "seed": 42,
+    "positive_sample_count": 5000,
+    "initial_negative_count": 5000
   },
   "test_data": {
     "test_dir": "data/test"

@@ -63,7 +63,54 @@ def crop_resize(image, box, size):
     return np.array(resized, dtype=np.uint8)
 
 
+def load_patch(path, size):
+    """读取单张图片并缩放到 size×size 的灰度 patch。
+
+    阶段：训练时按路径采样正样本、构造初始负样本与验证集。
+    对象：磁盘上的单张图片（尺寸任意）。
+    输入：
+        path: 图片路径。
+        size: 输出边长。
+    输出：
+        size×size 的 uint8 灰度 patch。
+    """
+    image = load_image(path)
+    resized = Image.fromarray(image).resize(
+        (size, size), Image.Resampling.BILINEAR
+    )
+    return np.array(resized, dtype=np.uint8)
+
+
 # 二、样本目录加载与划分
+
+
+def list_image_paths(folder):
+    """列出目录下所有图片路径，按文件名排序。"""
+    folder = Path(folder)
+    return sorted(
+        path
+        for path in folder.iterdir()
+        if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES
+    )
+
+
+def sample_patches(paths, count, size, rng):
+    """从路径列表中随机不重复采样并缩放到 size×size。
+
+    阶段：每层级联训练前采样正样本。
+    输入：
+        paths: 图片路径列表。
+        count: 采样数量；超过列表长度时取全部。
+        size: 输出边长。
+        rng: numpy 随机数生成器。
+    输出：
+        size×size 的 uint8 灰度 patch 列表。
+    """
+    count = max(0, min(int(count), len(paths)))
+    if count == 0:
+        return []
+    indices = rng.choice(len(paths), size=count, replace=False)
+    return [load_patch(paths[index], size) for index in indices]
 
 
 def load_patches(split_dir, base_size, deduplicate=False):
@@ -108,44 +155,75 @@ def load_patches(split_dir, base_size, deduplicate=False):
     return tuple(result)
 
 
-def _split_items(items, val_ratio, rng):
-    """按比例随机将样本列表划分为 (train_items, val_items)。"""
-    val_count = round(len(items) * val_ratio)
-    order = rng.permutation(len(items))
-    return [items[i] for i in order[val_count:]], [items[i] for i in order[:val_count]]
-
-
 def load_training_data(config):
     """加载训练与验证数据。
 
     阶段：级联训练开始前（train.main 第一步）。
     对象：config["train_dir"] 指向的训练目录。
-    原理：读取并去重正负样本，按 val_ratio 划出验证集用于层阈值校准。
+    原理：正样本只保留路径，每层训练时再随机采样并缩放到 base_size；
+          负样本按 initial_negative_count 随机取一部分作为初始负样本；
+          验证集从正、负样本中各预留 val_ratio，固定用于层阈值校准；
+          同时返回全部无脸图路径，供 hard negative 每轮打乱后逐张扫描。
     输入：
-        config: 数据配置，包含 train_dir、base_size、val_ratio、seed。
+        config: 数据配置，包含 train_dir、base_size、val_ratio、seed、
+                positive_sample_count、initial_negative_count。
     输出：
-        (positives, initial_negatives, validation_set, nonface_images)。
+        (positive_paths, initial_negatives, validation_set, nonface_paths)：
+        positive_paths 为每层采样用的正样本路径；
+        initial_negatives 为初始负样本 base_size×base_size patch 列表；
+        validation_set 为固定验证集；
+        nonface_paths 为全部无脸图路径（不加载到内存）。
     """
-    # 1. 读取配置并加载训练正负样本
+    # 1. 读取配置、列出并打乱正负样本路径
     base_size = int(config.get("base_size", 24))
     val_ratio = float(config.get("val_ratio", 0.2))
+    positive_sample_count = max(1, int(config.get("positive_sample_count", 5000)))
+    initial_negative_count = max(1, int(config.get("initial_negative_count", 5000)))
     rng = np.random.default_rng(config.get("seed", 42))
-    positives, negatives = load_patches(config["train_dir"], base_size, deduplicate=True)
 
-    # 2. 按 val_ratio 划分为训练集与验证集
-    train_pos, val_pos = _split_items(positives, val_ratio, rng)
-    train_neg, val_neg = _split_items(negatives, val_ratio, rng)
+    train_dir = Path(config["train_dir"])
+    positive_paths = list_image_paths(train_dir / "face")
+    nonface_paths = list_image_paths(train_dir / "non-face")
+    if not positive_paths or not nonface_paths:
+        raise ValueError("训练目录中必须同时提供 face/ 与 non-face/ 图片")
 
-    # 3. 组装验证集（人脸框为整张 24×24，非人脸框为空）
+    order = rng.permutation(len(positive_paths))
+    positive_paths = [positive_paths[i] for i in order]
+    order = rng.permutation(len(nonface_paths))
+    nonface_paths = [nonface_paths[i] for i in order]
+
+    # 2. 预留固定验证正样本，其余路径留给每层随机采样
+    validation_positive_count = max(1, round(positive_sample_count * val_ratio))
+    validation_positive_paths = positive_paths[:validation_positive_count]
+    training_positive_paths = positive_paths[validation_positive_count:]
+
+    # 3. 随机选取初始负样本，并按同样比例划出验证负样本
+    initial_negative_count = min(initial_negative_count, len(nonface_paths))
+    selected_negative_paths = nonface_paths[:initial_negative_count]
+    validation_negative_count = round(initial_negative_count * val_ratio)
+    validation_negative_paths = selected_negative_paths[:validation_negative_count]
+    training_negative_paths = selected_negative_paths[validation_negative_count:]
+
+    # 4. 加载初始负样本与固定验证集（均缩放到 base_size）
+    initial_negatives = [load_patch(path, base_size) for path in training_negative_paths]
     validation_set = [
-        {"image_id": f"face/{i}", "image": img, "boxes": [(0, 0, base_size, base_size)]}
-        for i, img in enumerate(val_pos)
+        {
+            "image_id": f"face/{i}",
+            "image": load_patch(path, base_size),
+            "boxes": [(0, 0, base_size, base_size)],
+        }
+        for i, path in enumerate(validation_positive_paths)
     ] + [
-        {"image_id": f"nonface/{i}", "image": img, "boxes": []}
-        for i, img in enumerate(val_neg)
+        {"image_id": f"nonface/{i}", "image": load_patch(path, base_size), "boxes": []}
+        for i, path in enumerate(validation_negative_paths)
     ]
 
-    return train_pos, train_neg, validation_set, []
+    return (
+        training_positive_paths,
+        initial_negatives,
+        validation_set,
+        nonface_paths,
+    )
 
 
 def load_test_set(config):

@@ -14,6 +14,22 @@ import numpy as np
 from . import data, detect, evaluate, feature
 
 
+_GPU_BACKEND = None
+
+
+def _gpu_backend():
+    """返回可用的 GPU 后端模块；没有 torch 或 CUDA 时返回 None。"""
+    global _GPU_BACKEND
+    if _GPU_BACKEND is None:
+        try:
+            from . import gpu_backend
+        except ImportError:
+            _GPU_BACKEND = False
+        else:
+            _GPU_BACKEND = gpu_backend if gpu_backend.is_available() else False
+    return _GPU_BACKEND or None
+
+
 def train_stage(feature_matrix, labels, weak_classifier_count, feature_ids):
     """训练单层 AdaBoost
 
@@ -25,7 +41,22 @@ def train_stage(feature_matrix, labels, weak_classifier_count, feature_ids):
     输出：
         stage 结构，包含全局 feature_ids、polarities、thresholds、alphas、
         stage_threshold。
+    说明：
+        有可用 CUDA 时在 GPU 上执行特征扫描，否则回退到 numpy 实现；
+        两种实现的输入、输出与算法完全一致。
     """
+    backend = _gpu_backend()
+    if backend is not None:
+        return backend.train_stage(
+            feature_matrix, labels, weak_classifier_count, feature_ids
+        )
+    return _train_stage_numpy(
+        feature_matrix, labels, weak_classifier_count, feature_ids
+    )
+
+
+def _train_stage_numpy(feature_matrix, labels, weak_classifier_count, feature_ids):
+    """numpy 参考实现：语义与公开的 train_stage 完全一致。"""
     feature_matrix = np.asarray(feature_matrix, dtype=np.float32)
     labels = np.asarray(labels)
     feature_ids = np.asarray(feature_ids, dtype=np.int64)
@@ -175,27 +206,31 @@ def train_stage(feature_matrix, labels, weak_classifier_count, feature_ids):
 
 def collect_hard_negatives(
     cascade,
-    nonface_images,
+    nonface_paths,
     detector_config,
     hard_negative_batch_limit,
+    rng,
 ):
     """收集当前级联的 hard negatives
 
     输入：
         cascade: 当前级联模型。
-        nonface_images: 无脸原图列表。
+        nonface_paths: 无脸原图路径列表。
         detector_config: 检测配置，包含 feature_table_path、scale_step、step_base_pixels 等。
         hard_negative_batch_limit: 最多收集的负样本数量。
+        rng: 随机数生成器，用于每轮打乱无脸图扫描顺序。
     输出：
         负样本 patch 列表，每个为 24×24；数量不超过 hard_negative_batch_limit。
     说明：
-        调用 detect.scan_image，使用返回的原始框（不做 NMS），
-        窗口可能是 24×window_scale，裁剪后 resize 到 24×24。
+        每轮按 rng 打乱路径后逐张读图并调用 detect.scan_image，
+        使用返回的原始框（不做 NMS），窗口可能是 24×window_scale，
+        裁剪后 resize 到 24×24。
     """
     base_size = int(cascade["base_size"])
     patches = []
     seen = set()
-    for image in nonface_images:
+    for index in rng.permutation(len(nonface_paths)):
+        image = data.load_image(nonface_paths[index])
         scan = detect.scan_image(image, cascade, detector_config)
         for x, y, w, h, _score in scan.boxes:
             # 对范围做保证,不满足的直接舍弃
@@ -266,15 +301,16 @@ def main(config):
         无（把训练好的模型保存到磁盘）。
 
     流程：
-        1. 读取配置，用 data.load_training_data 获取正样本、初始负样本、
-           验证集和无脸图；
-        2. 加载特征表和元数据，选择训练特征子集，缓存正样本特征值；
+        1. 读取配置，用 data.load_training_data 获取正样本路径、初始负样本、
+           验证集和无脸图路径；
+        2. 加载特征表和元数据，选择训练特征子集；
         3. 外层循环：
+           - 每层从正样本路径中随机采样并缩放到 base_size，计算特征矩阵；
            - 组装“正样本 + 当前负样本”的特征矩阵；
            - 内层循环训练 stage，逐步增加弱分类器数量，直到该层误检达标；
            - 在验证集上校准新 stage 的阈值；
            - 逐窗口评估总检出率/误检率；
-           - 未达标则调用 collect_hard_negatives 更新负样本池；
+           - 未达标则调用 collect_hard_negatives 打乱无脸图路径收集难负样本；
         4. 调用 save_cascade 保存模型。
     """
     # 1. 读取训练与检测配置
@@ -300,9 +336,12 @@ def main(config):
     output_model_path = config.get("output_model", "model/cascade.npz")
 
     # 2. 加载数据、特征表与元数据，挑选训练特征子集
-    positives, initial_negatives, validation_set, nonface_images = (
-        data.load_training_data(config["data"])
+    data_cfg = config["data"]
+    positive_paths, initial_negatives, validation_set, nonface_paths = (
+        data.load_training_data(data_cfg)
     )
+    positive_sample_count = max(1, int(data_cfg.get("positive_sample_count", 5000)))
+    rng = np.random.default_rng(data_cfg.get("seed", 42))
     feature_table = feature.load_feature_table(feature_table_path)
     metadata = feature.load_feature_table_metadata(feature_table_path)
 
@@ -321,10 +360,10 @@ def main(config):
         "stages": [],
     }
 
-    def patch_values(patch):
-        ii, sq = feature.integral_images(patch)
-        return feature.normalized_feature_values(
-            feature_table, training_feature_ids, ii, sq, 0, 0, 1.0, base_size=base_size
+    def patch_matrix(patches):
+        """批量计算一组窗口的特征矩阵（与逐窗口求值结果逐位一致）。"""
+        return feature.normalized_feature_values_batch(
+            feature_table, training_feature_ids, patches, base_size=base_size
         )
 
     def evaluate_current():
@@ -350,15 +389,20 @@ def main(config):
         stage["stage_threshold"] = best_thr
         return evaluate_current()
 
-    # 3. 预计算固定的正样本特征矩阵，初始化负样本池
-    positive_matrix = np.stack([patch_values(p) for p in positives])
-    positive_labels = np.ones(len(positives), dtype=np.int32)
+    # 3. 初始化负样本池；正样本在每层训练前重新采样
     negatives = list(initial_negatives)
 
     # 4. 级联外层循环：逐层训练 stage、校准阈值、挖掘 hard negatives
     fpr, prev_dr = float("inf"), 1.0
     while fpr > target_fpr and len(cascade["stages"]) < max_stages:
-        negative_matrix = np.stack([patch_values(p) for p in negatives])
+        # 4.0 每层随机采样正样本并缩放，计算其特征矩阵
+        positive_patches = data.sample_patches(
+            positive_paths, positive_sample_count, base_size, rng
+        )
+        positive_matrix = patch_matrix(positive_patches)
+        positive_labels = np.ones(len(positive_patches), dtype=np.int32)
+
+        negative_matrix = patch_matrix(negatives)
         feature_matrix = np.vstack([positive_matrix, negative_matrix])
         labels = np.concatenate(
             [positive_labels, np.zeros(len(negatives), dtype=np.int32)]
@@ -387,7 +431,7 @@ def main(config):
 
         # 4.2 用当前级联在无脸图上挖掘 hard negatives，更新负样本池
         new_negatives = collect_hard_negatives(
-            cascade, nonface_images, detector_cfg, hard_neg_limit
+            cascade, nonface_paths, detector_cfg, hard_neg_limit, rng
         )
         if not new_negatives:
             break

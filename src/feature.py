@@ -186,3 +186,92 @@ def normalized_feature_values(feature_table, feature_ids, integral,
     # 3. 除以 window_scale² · std 完成尺度与光照归一化
     std = np.sqrt(variance_numerator) / area
     return (values / (window_scale ** 2 * std)).astype(np.float32)
+
+
+# 四、训练用批量特征求值
+
+
+# 单块最多计算的特征数与元素预算（样本数 × 特征数 × 矩形数）
+_BATCH_CHUNK_FEATURES = 256
+_BATCH_MAX_ELEMENTS = 8_000_000
+
+
+def normalized_feature_values_batch(feature_table, feature_ids, patches,
+                                    base_size=24):
+    """批量计算一批 base_size×base_size 窗口的归一化特征值。
+
+    阶段：训练时为一批正/负样本构建特征矩阵。
+    对象：形状 (样本数, base_size, base_size) 的灰度窗口栈。
+    原理：把所有窗口放到批维度上构建积分图，再按特征分块向量化求矩形和；
+          对每个窗口，结果与调用
+          normalized_feature_values(ft, ids, ii, sq, 0, 0, 1.0, base_size)
+          完全一致（整数运算逐位相同，最后同样除以 std 并转 float32），
+          只是省去逐窗口调用与重复构造矩形坐标的开销。
+    输入：
+        feature_table: FeatureTable 实例。
+        feature_ids: 要计算的特征 ID 序列。
+        patches: (样本数, base_size, base_size) 的 uint8 灰度窗口。
+        base_size: 基窗口边长，默认 24。
+    输出：
+        (样本数, len(feature_ids)) 的 float32 数组。
+    """
+    patches = np.asarray(patches)
+    ids = np.asarray(feature_ids, dtype=np.intp)
+    n_patches = patches.shape[0] if patches.ndim else 0
+    if n_patches == 0:
+        return np.zeros((0, ids.size), dtype=np.float32)
+    if patches.ndim != 3 or patches.shape[1:] != (base_size, base_size):
+        raise ValueError("patches 的形状必须为 (样本数, base_size, base_size)")
+
+    side = base_size
+    area = side * side
+
+    # 1. 批量积分图：与 integral_images 的单图算法相同，第 0 行/列补 0
+    image = patches.astype(np.int64)
+    integral = np.zeros((n_patches, side + 1, side + 1), dtype=np.int64)
+    integral[:, 1:, 1:] = np.cumsum(np.cumsum(image, axis=1), axis=2)
+    squared_integral = np.zeros_like(integral)
+    squared_integral[:, 1:, 1:] = np.cumsum(
+        np.cumsum(image * image, axis=1), axis=2
+    )
+
+    # 2. 每个窗口的方差分子；零方差窗口整行输出 0
+    total = integral[:, -1, -1]
+    total_sq = squared_integral[:, -1, -1]
+    variance_numerator = area * total_sq - total * total
+    valid = variance_numerator > 0
+    std = np.zeros(n_patches, dtype=np.float64)
+    std[valid] = np.sqrt(variance_numerator[valid]) / area
+
+    # 3. 预取本批特征对应的矩形坐标与符号（window_scale=1，与逐窗口实现一致）
+    rects = np.rint(feature_table._rects[ids] * 1.0).astype(np.intp)
+    signs = feature_table._signs[ids]
+    stride = side + 1
+    # 积分图转成 (像素位置, 样本) 的连续布局，按第一维 gather 比按第二维快
+    flat = np.ascontiguousarray(
+        integral.transpose(1, 2, 0).reshape(stride * stride, n_patches)
+    )
+
+    # 4. 按特征分块批量求矩形和，累加符号后除以 std
+    max_rects = rects.shape[1]
+    chunk = min(
+        _BATCH_CHUNK_FEATURES,
+        max(1, _BATCH_MAX_ELEMENTS // max(1, n_patches * max_rects)),
+    )
+    out = np.zeros((ids.size, n_patches), dtype=np.float32)
+    for start in range(0, ids.size, chunk):
+        end = min(start + chunk, ids.size)
+        left, top, right, bottom = np.moveaxis(rects[start:end], -1, 0)
+        sums = (
+            flat[bottom * stride + right]
+            - flat[top * stride + right]
+            - flat[bottom * stride + left]
+            + flat[top * stride + left]
+        )
+        values = np.sum(sums * signs[start:end, :, None], axis=1)
+        block = np.zeros((end - start, n_patches), dtype=np.float64)
+        np.divide(values, std[None, :], out=block, where=valid[None, :])
+        out[start:end] = block.astype(np.float32)
+
+    # 转回 (样本数, 特征数)；调用方用 np.vstack 时无需再复制
+    return out.T
