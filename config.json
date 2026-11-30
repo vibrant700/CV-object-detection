@@ -1,17 +1,12 @@
 {
   "data": {
-    "cbcl_train_dir": "data/cbcl/train",
-    "face_dir": "data/faces",
-    "nonface_dir": "data/nonfaces",
-    "annotations_path": "data/annotations.json",
+    "train_dir": "data/train",
     "base_size": 24,
     "val_ratio": 0.2,
     "seed": 42
   },
   "test_data": {
-    "face_dir": "data/test/faces",
-    "nonface_dir": "data/test/nonfaces",
-    "annotations_path": "data/test/annotations.json"
+    "test_dir": "data/test"
   },
   "train": {
     "feature_table_path": "cache/feature_table.npz",
@@ -42,7 +37,6 @@
     "image_path": "data/test.jpg"
   },
   "evaluate": {
-    "cbcl_test_dir": "data/cbcl/test",
     "false_positive_counts": [0, 5, 10, 25, 50]
   },
   "output_model": "model/cascade.npz"

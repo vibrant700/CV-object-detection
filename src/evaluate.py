@@ -3,7 +3,6 @@
 数据由 data 提供，检测由 detect 提供；本模块不依赖 train。
 """
 
-import argparse
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,12 +251,26 @@ def compute_roc(detections_by_image, ground_truth_by_image,
 # 五、评估总入口
 
 
-def evaluate_cbcl(cascade, split_dir, feature_table_path):
-    """对每张 CBCL 测试图打一次级联分数，统计窗口级检出率和误报率。"""
+def evaluate_patches(cascade, split_dir, feature_table_path):
+    """对测试集样本窗口逐一执行级联打分，统计检出率和误报率。
+
+    阶段：模型训练完成后的测试评估。
+    对象：测试目录下的 24×24 正负样本窗口。
+    原理：对每个测试窗口计算积分图并过 cascade_score，
+          统计正样本通过率（检出率）与负样本误通过率（误报率）。
+    输入：
+        cascade: 已加载的级联模型。
+        split_dir: 测试集目录（含 face/ 与 non-face/）。
+        feature_table_path: 特征表路径。
+    输出：
+        Evaluation。
+    """
+    # 1. 加载测试窗口与特征表
     base_size = cascade["base_size"]
-    positives, negatives = data.load_cbcl_patches(split_dir, base_size)
+    positives, negatives = data.load_patches(split_dir, base_size)
     feature_table = feature.load_feature_table(feature_table_path)
 
+    # 2. 对单个窗口算积分图并执行级联判断
     def accepts(patch):
         integral, squared = feature.integral_images(patch)
         accepted, _ = detect.cascade_score(
@@ -268,60 +281,36 @@ def evaluate_cbcl(cascade, split_dir, feature_table_path):
         )
         return accepted
 
+    # 3. 汇总正样本检出数与负样本误报数
     true_positives = sum(map(accepts, positives))
     false_positives = sum(map(accepts, negatives))
-    return Evaluation(true_positives / len(positives), false_positives / len(negatives),
-                      false_positives, len(positives) + len(negatives))
+    return Evaluation(
+        detection_rate=true_positives / len(positives),
+        false_positive_rate_per_window=false_positives / len(negatives),
+        false_positive_count=false_positives,
+        windows_scanned=len(positives) + len(negatives),
+    )
 
 
-def main(cbcl=False):
-    """评估入口。
+def main():
+    """测试集评估总入口。
 
-    输入：
-        cbcl 为真时评估 CBCL 窗口，否则评估带框的整图数据。
-    输出：
-        无（保存指标和 ROC 数据）。
-    说明：
-        data.load_test_set 读取测试集，detect.load_cascade 加载模型，
-        调用 evaluate_detector 和 compute_roc。
+    阶段：模型训练完成后的最终验收。
+    对象：config.json 中指定的模型文件与测试集目录。
+    原理：读取配置 -> 加载模型 -> 在测试集上统计检出率与误报率 -> 输出结果。
     """
-    # 1. 从项目根目录的 config.json 读取模型、测试集和检测配置
+    # 1. 从 config.json 读取模型、测试集和特征表路径
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    model_path = config["output_model"]
-    detector_config = config["detector"]
-    cascade = detect.load_cascade(model_path)
-    if cbcl:
-        result = evaluate_cbcl(cascade, config["evaluate"]["cbcl_test_dir"],
-                               detector_config["feature_table_path"])
-        print(f"CBCL 检出率: {result.detection_rate:.4f}, "
-              f"误报率: {result.false_positive_rate_per_window:.4f}, "
-              f"误报数: {result.false_positive_count}, 窗口数: {result.windows_scanned}")
-        return
+    cascade = detect.load_cascade(config["output_model"])
 
-    test_config = config["test_data"]
-    fp_targets = config["evaluate"]["false_positive_counts"]
-
-    # 2. 加载测试集与模型，执行每图评估
-    test_set = data.load_test_set(test_config)
-    detection_rate, false_positive_count, detections_by_image = evaluate_detector(
-        cascade, test_set, detector_config
+    # 2. 评估测试集并输出指标
+    result = evaluate_patches(
+        cascade,
+        config["test_data"]["test_dir"],
+        config["detector"]["feature_table_path"],
     )
-
-    # 3. 计算 ROC 曲线并输出指标
-    ground_truth_by_image = {
-        item.get("image_id", str(i)): item["boxes"] for i, item in enumerate(test_set)
-    }
-    roc = compute_roc(
-        detections_by_image,
-        ground_truth_by_image,
-        fp_targets,
-        iou_threshold=detector_config["match_iou_threshold"],
+    print(
+        f"检出率: {result.detection_rate:.4f}, "
+        f"误报率: {result.false_positive_rate_per_window:.4f}, "
+        f"误报数: {result.false_positive_count}, 窗口数: {result.windows_scanned}"
     )
-    print(f"检出率: {detection_rate:.4f}, 误检数: {false_positive_count}")
-    print(f"ROC ({roc['false_positive_counts']}): {roc['detection_rates']}")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="评估已训练的人脸级联模型")
-    parser.add_argument("--cbcl", action="store_true", help="评估 CBCL 官方测试窗口")
-    main(cbcl=parser.parse_args().cbcl)

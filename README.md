@@ -2,7 +2,7 @@
 
 基于 Viola & Jones, *Robust Real-Time Face Detection*（IJCV 2004）的实现：Haar-like 特征 + 积分图 + AdaBoost + 级联 + 多尺度滑窗。
 
-`scripts/data/` 提供数据准备脚本，`src/feature.py` 提供训练和检测共用的 Haar 特征求值。
+`src/data.py` 支持直接读取 CBCL 原始 `.pgm` / `.png` 样本与整图标注数据，`src/feature.py` 提供训练和检测共用的 Haar 特征求值。
 
 ## 目录结构
 
@@ -14,8 +14,6 @@ src/
 ├── detect.py     # 模型加载、多尺度检测、NMS
 └── evaluate.py   # 框匹配、检出率/误检率、ROC
 scripts/
-├── data/
-│   └── prepare_cbcl.py
 └── features/
     └── prepare_features.py   # 离线生成特征表
 data/                      # 训练/验证/测试数据
@@ -25,11 +23,11 @@ cache/                     # 可重建的中间产物（特征表等）
 
 ## 目的
 
-准备 CBCL 训练窗口、论文使用的 MIT + CMU 正脸测试集，以及 Haar 特征表。以下命令在仓库根目录执行。
+准备 CBCL 训练/测试窗口、论文使用的 MIT + CMU 正脸测试集，以及 Haar 特征表。以下命令在仓库根目录执行。
 
 1. 安装依赖。`python -m pip install numpy pillow`
-2. 将 CBCL 的 `face.train.tar.gz` 和 `face.test.tar.gz` 放入 `data/raw/`，生成 24×24 PNG。`python scripts/data/prepare_cbcl.py`
-3. 下载论文使用的 MIT + CMU 正脸测试图和关键点标注，放入 `data/raw/`。[CMU 下载页](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)
+2. 将 CBCL 数据集解压到 `data/train/` 与 `data/test/`（含 `face/` 和 `non-face/` 子目录），`src/data.py` 会直接读取 `.pgm` / `.png` 并自动缩放到 24×24。
+3. 下载论文使用的 MIT + CMU 正脸测试图和关键点标注，放入 `data/`。[CMU 下载页](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)
 4. 仓库已包含 Haar 特征表。需要重建时运行 `python scripts/features/prepare_features.py`。
 
 ## 快速开始

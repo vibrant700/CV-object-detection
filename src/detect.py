@@ -131,9 +131,7 @@ def scan_image(image, cascade, config):
     scale_step = float(config.get("scale_step", 1.25))
     step = max(1, int(round(float(config.get("step_base_pixels", 2.0)))))
     min_window = int(config.get("min_window_pixels", base_size))
-    max_side = min(height, width)
-    if "max_window_pixels" in config:
-        max_side = min(max_side, int(config["max_window_pixels"]))
+    max_side = min(height, width, int(config.get("max_window_pixels", min(height, width))))
 
     scales = []
     scale = min_window / float(base_size)
@@ -147,16 +145,13 @@ def scan_image(image, cascade, config):
     pil_src = Image.fromarray(np.asarray(image, dtype=np.uint8), mode="L")
 
     for s in scales:
-        # 3.1 按当前尺度缩小图像并计算该层的积分图（尺寸未变时直接用原图）
+        # 3.1 按当前尺度缩小图像并计算该层的积分图
         scaled_h = int(round(height / s))
         scaled_w = int(round(width / s))
-        if scaled_h == height and scaled_w == width:
-            pyr_img = image
-        else:
-            pyr_img = np.asarray(
-                pil_src.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR),
-                dtype=np.uint8,
-            )
+        pyr_img = np.asarray(
+            pil_src.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR),
+            dtype=np.uint8,
+        )
         integral, squared_integral = feature.integral_images(pyr_img)
         orig_win = int(round(base_size * s))
 

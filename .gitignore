@@ -1,5 +1,18 @@
-.vscode
-reference/
+# Python 缓存与虚拟环境
 __pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 数据集、中间产物与模型
 /data/
+/cache/
+/model/
+
+# 编辑器与本地文档
+.vscode/
+.idea/
+reference/
 /docs/
+.DS_Store
+Thumbs.db

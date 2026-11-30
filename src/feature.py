@@ -12,26 +12,28 @@
 import numpy as np
 
 
+# 一、积分图计算
+
+
 def integral_images(image):
-    """计算原图和像素平方的积分图。
+    """计算原图与像素平方的积分图。
 
-    约定：
-        integral 形状为 (H+1, W+1)，第 0 行/列为 0；
-        integral[y, x] = image[:y, :x] 的像素和；
-        矩形 [x1, x2) × [y1, y2) 的和为
-        integral[y2, x2] - integral[y1, x2]
-        - integral[y2, x1] + integral[y1, x1]。
-
+    阶段：训练时对每个 24×24 样本调用；检测时对图像金字塔每一层调用。
+    对象：单张 H×W 灰度图。
+    原理：通过二维前缀和预处理，使后续任意矩形区域像素和与窗口方差都在 O(1) 内算出；
+          第 0 行和第 0 列补 0，矩形 [x1, x2) × [y1, y2) 的和为四角加减。
     输入：
         image: H×W 灰度图。
     输出：
         (integral, squared_integral)，均为 int64 的 (H+1)×(W+1) 数组。
     """
+    # 1. 初始化 (H+1)×(W+1) 积分图缓冲，第 0 行/列为 0
     image = np.asarray(image)
     height, width = image.shape
     integral = np.zeros((height + 1, width + 1), dtype=np.int64)
     squared_integral = np.zeros((height + 1, width + 1), dtype=np.int64)
 
+    # 2. 用 int64 沿行、列做二维累加，避免像素平方求和溢出
     image_int = image.astype(np.int64, copy=False)
     integral[1:, 1:] = np.cumsum(np.cumsum(image_int, axis=0), axis=1)
     squared_integral[1:, 1:] = np.cumsum(
@@ -40,18 +42,28 @@ def integral_images(image):
     return integral, squared_integral
 
 
+# 二、特征表加载与紧凑表示
+
+
 class FeatureTable(list):
-    """由磁盘加载的只读特征定义，附带用于批量查询的定长矩形坐标。"""
+    """只读特征表：对外兼容 list[dict]，内部附带定长紧凑数组供向量化批量查询。"""
 
     def __init__(self, offsets, rects, signs):
-        super().__init__({
-            "rects": [tuple(map(int, rect)) for rect in rects[start:end]],
-            "signs": signs[start:end].tolist(),
-        } for start, end in zip(offsets[:-1], offsets[1:]))
+        # 1. 还原为标准 list[dict] 结构，保持按特征 ID 下标访问兼容
+        super().__init__(
+            {
+                "rects": [tuple(map(int, rect)) for rect in rects[start:end]],
+                "signs": signs[start:end].tolist(),
+            }
+            for start, end in zip(offsets[:-1], offsets[1:])
+        )
+
+        # 2. 打包为定长 (N, max_rects, 4) 与 (N, max_rects) 数组，空位 sign=0 不影响求和
         counts = np.diff(offsets)
         slots = np.arange(int(counts.max(initial=0)))
         valid = slots < counts[:, None]
         indices = (offsets[:-1, None] + slots)[valid]
+
         self._rects = np.zeros((*valid.shape, 4), dtype=np.int32)
         self._signs = np.zeros(valid.shape, dtype=np.int8)
         self._rects[valid] = rects[indices]
@@ -59,117 +71,118 @@ class FeatureTable(list):
 
 
 def load_feature_table(path):
-    """加载特征表。
+    """从磁盘加载离线生成的特征几何表。
 
-    输入：
-        path: prepare_features.py 生成的特征表文件路径。
-    输出：
-        特征表，结构与脚本内 enumerate_features 的返回值一致。
-    """
-    with np.load(path) as data:
-        offsets = data["offsets"]
-        rects = data["rects"]
-        signs = data["signs"]
-
-    return FeatureTable(offsets, rects, signs)
-
-
-def load_feature_table_metadata(path):
-    """加载特征表元数据。
-
+    阶段：训练开始或检测首次扫描前调用一次。
+    对象：cache/feature_table.npz。
     输入：
         path: 特征表文件路径。
     输出：
-        dict，包含 version、base_size、feature_count、sha256；
-        旧文件缺少元数据时，对应值为 "0"/None。
+        FeatureTable 实例（兼容 list[dict]，支持批量向量化求值）。
     """
     with np.load(path) as data:
-        files = set(data.files)
+        return FeatureTable(data["offsets"], data["rects"], data["signs"])
+
+
+def load_feature_table_metadata(path):
+    """读取特征表的元信息。
+
+    阶段：训练开始组装级联模型元数据时调用。
+    对象：cache/feature_table.npz。
+    输入：
+        path: 特征表文件路径。
+    输出：
+        dict，包含 version、base_size、feature_count、sha256。
+    """
+    with np.load(path) as data:
         return {
-            "version": str(data["version"].item()) if "version" in files else "0",
-            "base_size": int(data["base_size"].item()) if "base_size" in files else None,
-            "feature_count": int(data["feature_count"].item()) if "feature_count" in files else None,
-            "sha256": str(data["sha256"].item()) if "sha256" in files else None,
+            "version": str(data["version"].item()),
+            "base_size": int(data["base_size"].item()),
+            "feature_count": int(data["feature_count"].item()),
+            "sha256": str(data["sha256"].item()),
         }
 
 
+# 三、特征求值
+
+
 def _rectangle_sum(integral, x1, y1, x2, y2):
+    """利用积分图四角公式 O(1) 计算矩形 [x1, x2) × [y1, y2) 的像素和。"""
     return integral[y2, x2] - integral[y1, x2] - integral[y2, x1] + integral[y1, x1]
 
 
-def raw_feature_value(integral, feature_table, window_x, window_y,
-                      window_scale=1.0):
-    """计算单个特征的原始值。
+def raw_feature_value(integral, feature_spec, window_x, window_y, window_scale=1.0):
+    """计算单个 Haar 特征的原始值（未归一化）。
 
+    阶段：单特征调试验证。
+    对象：单个特征定义 {"rects": [...], "signs": [...]} 与积分图。
+    原理：将特征内的 2~4 个矩形平移到窗口位置，用积分图求白区和减灰区和。
     输入：
-        integral: 积分图。
-        feature_table: 单个特征的矩形角点，即 {"rects": [...], "signs": [...]}。
-        window_x: 窗口左上角的横坐标。
-        window_y: 窗口左上角的纵坐标。
-        window_scale: 窗口相对 24×24 的缩放因子。
+        integral: 原图积分图。
+        feature_spec: 单个特征的矩形角点与符号字典。
+        window_x, window_y: 窗口左上角坐标。
+        window_scale: 窗口相对基窗口的缩放因子。
     输出：
-        白区像素和减灰区像素和得到的原始特征值（未归一化）。
+        原始特征值（整数）。
     """
     value = 0
-    for (x1, y1, x2, y2), sign in zip(feature_table["rects"], feature_table["signs"]):
-        value += sign * int(_rectangle_sum(
-            integral,
-            window_x + round(x1 * window_scale), window_y + round(y1 * window_scale),
-            window_x + round(x2 * window_scale), window_y + round(y2 * window_scale),
-        ))
+    for (x1, y1, x2, y2), sign in zip(feature_spec["rects"], feature_spec["signs"]):
+        value += sign * int(
+            _rectangle_sum(
+                integral,
+                window_x + round(x1 * window_scale),
+                window_y + round(y1 * window_scale),
+                window_x + round(x2 * window_scale),
+                window_y + round(y2 * window_scale),
+            )
+        )
     return value
 
 
 def normalized_feature_values(feature_table, feature_ids, integral,
                               squared_integral, window_x, window_y,
                               window_scale, base_size=24):
-    """计算指定特征的归一化值。
+    """批量计算当前窗口下指定特征的归一化值。
 
+    阶段：训练构建特征矩阵（一次算几万个特征）；检测滑窗评估当前层（一次算几个特征）。
+    对象：当前窗口（由 window_x, window_y, window_scale 定位）与目标特征 ID 列表。
+    原理：先用原图与平方积分图 O(1) 算出窗口标准差 std（纯整数算方差分子防精度损失），
+          再批量用高级索引算出所有矩形像素和并按正负号累加，最后除以 window_scale²·std
+          消除光照对比度与尺度影响；零方差纯色窗口直接返回全零。
     输入：
-        feature_table: 特征表。
+        feature_table: FeatureTable 实例。
         feature_ids: 要计算的特征 ID 序列。
-        integral: 积分图。
-        squared_integral: 平方积分图。
-        window_x: 窗口左上角的横坐标。
-        window_y: 窗口左上角的纵坐标。
-        window_scale: 窗口相对 24×24 的缩放因子。
+        integral, squared_integral: 原图与平方积分图。
+        window_x, window_y: 窗口左上角坐标。
+        window_scale: 窗口相对 base_size 的缩放因子。
+        base_size: 基窗口边长，默认 24。
     输出：
-        一维数组，长度等于 len(feature_ids)，
-        每个值为原始值 / (window_scale²·std)。零方差窗口返回全零。
-
-    说明：
-        训练时传入 24×24 patch 的积分图，窗口坐标为 0，
-        window_scale=1，feature_ids=训练子集；
-        检测时传入整图积分图，窗口坐标和 window_scale 对应当前窗口。
+        一维 float32 数组，长度等于 len(feature_ids)。
     """
-    if window_scale <= 0:
-        raise ValueError("window_scale 必须大于零")
+    # 1. 用原图与平方积分图 O(1) 计算当前窗口的方差分子（area * Σx² - (Σx)²）
+    ids = np.asarray(feature_ids, dtype=np.intp)
     side = round(base_size * window_scale)
     x2, y2 = window_x + side, window_y + side
-    if (side < 1 or window_x < 0 or window_y < 0
-            or y2 >= integral.shape[0] or x2 >= integral.shape[1]):
-        raise ValueError("特征窗口超出图像范围")
-
-    ids = np.asarray(feature_ids, dtype=np.intp)
     area = side * side
+
     total = int(_rectangle_sum(integral, window_x, window_y, x2, y2))
     total_sq = int(_rectangle_sum(squared_integral, window_x, window_y, x2, y2))
     variance_numerator = area * total_sq - total * total
-    if variance_numerator <= 0 or ids.size == 0:
+    if variance_numerator <= 0:
         return np.zeros(ids.size, dtype=np.float32)
 
-    if isinstance(feature_table, FeatureTable):
-        rects = feature_table._rects[ids]
-        if window_scale != 1.0:
-            rects = np.rint(rects * window_scale).astype(np.intp)
-        left, top, right, bottom = np.moveaxis(rects, -1, 0)
-        sums = _rectangle_sum(integral, left + window_x, top + window_y,
-                              right + window_x, bottom + window_y)
-        values = np.sum(sums * feature_table._signs[ids], axis=1)
-    else:
-        values = np.array([
-            raw_feature_value(integral, feature_table[i], window_x, window_y, window_scale)
-            for i in ids
-        ])
+    # 2. 用 FeatureTable 紧凑数组批量向量化计算所有目标特征的原始值
+    rects = np.rint(feature_table._rects[ids] * window_scale).astype(np.intp)
+    left, top, right, bottom = np.moveaxis(rects, -1, 0)
+    sums = _rectangle_sum(
+        integral,
+        left + window_x,
+        top + window_y,
+        right + window_x,
+        bottom + window_y,
+    )
+    values = np.sum(sums * feature_table._signs[ids], axis=1)
+
+    # 3. 除以 window_scale² · std 完成尺度与光照归一化
     std = np.sqrt(variance_numerator) / area
     return (values / (window_scale ** 2 * std)).astype(np.float32)
