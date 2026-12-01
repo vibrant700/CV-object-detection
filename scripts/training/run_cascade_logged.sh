@@ -88,12 +88,14 @@ def run(config_path):
         threshold = float(cascade["stages"][-1]["stage_threshold"])
         return latest
 
-    def mine(cascade, paths, detector_config, limit, rng):
+    def mine(cascade, paths, detector_config, limit, per_image_limit, rng):
         nonlocal stage_number, previous_dr, previous_fpr, mined
         accepted = latest
         report_attempt("accepted")
         log(f"stage={stage_number} mining_start images={len(paths)} limit={limit}")
-        samples = original_mine(cascade, paths, detector_config, limit, rng)
+        samples = original_mine(
+            cascade, paths, detector_config, limit, per_image_limit, rng
+        )
         mined = len(samples)
         log(f"stage={stage_number} mining_done hard_negatives={mined}")
         previous_dr = accepted.detection_rate

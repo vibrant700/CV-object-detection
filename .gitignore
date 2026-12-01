@@ -8,6 +8,7 @@ venv/
 /data/
 /cache/
 /model/
+/output/
 
 # 编辑器与本地文档
 .vscode/
