@@ -14,7 +14,7 @@
     "feature_table_path": "cache/feature_table.npz",
     "base_size": 24,
     "training_feature_count": 40000,
-    "target_false_positive_rate_per_window": 0.0001,
+    "target_false_positive_rate_per_window": 0.0025,
     "per_stage_false_positive_target": 0.5,
     "per_stage_detection_target": 0.99,
     "maximum_stage_count": 20,
