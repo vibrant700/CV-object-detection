@@ -22,6 +22,7 @@
     "maximum_weak_classifier_count": 200,
     "weak_classifier_step": 10,
     "hard_negative_batch_limit": 2000,
+    "hard_negative_per_image_limit": 10,
     "negative_update_mode": "replace",
     "negative_pool_limit": 10000,
     "calibration_iterations": 12,

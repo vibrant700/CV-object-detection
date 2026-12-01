@@ -81,6 +81,43 @@ def load_patch(path, size):
     return np.array(resized, dtype=np.uint8)
 
 
+def load_random_patch(path, size, rng):
+    """从单张图片中随机裁一个正方形窗口并缩放到 size×size。
+
+    阶段：构造初始负样本与验证负样本。
+    对象：任意尺寸的无脸原图。
+    原理：窗口边长在 [size, min(H, W)] 上按对数均匀采样（近似检测时的
+          多尺度分布），位置均匀随机；小图退化为整图缩放。
+          与 hard negative 的 24×24 裁剪窗口保持同一分布。
+    输入：
+        path: 图片路径。
+        size: 输出边长与最小窗口边长。
+        rng: numpy 随机数生成器。
+    输出：
+        size×size 的 uint8 灰度 patch。
+    """
+    image = load_image(path)
+    height, width = image.shape
+    max_side = min(height, width)
+    if max_side <= size:
+        resized = Image.fromarray(image).resize(
+            (size, size), Image.Resampling.BILINEAR
+        )
+        return np.array(resized, dtype=np.uint8)
+
+    # 对数均匀选窗口边长，再随机选位置
+    ratio = max_side / size
+    side = int(round(size * ratio ** float(rng.uniform())))
+    side = min(max(side, size), max_side)
+    top = int(rng.integers(0, height - side + 1))
+    left = int(rng.integers(0, width - side + 1))
+    patch = image[top:top + side, left:left + side]
+    resized = Image.fromarray(patch).resize(
+        (size, size), Image.Resampling.BILINEAR
+    )
+    return np.array(resized, dtype=np.uint8)
+
+
 # 二、样本目录加载与划分
 
 
@@ -204,8 +241,10 @@ def load_training_data(config):
     validation_negative_paths = selected_negative_paths[:validation_negative_count]
     training_negative_paths = selected_negative_paths[validation_negative_count:]
 
-    # 4. 加载初始负样本与固定验证集（均缩放到 base_size）
-    initial_negatives = [load_patch(path, base_size) for path in training_negative_paths]
+    # 4. 加载初始负样本与固定验证集：正样本整图缩放，负样本随机裁剪
+    initial_negatives = [
+        load_random_patch(path, base_size, rng) for path in training_negative_paths
+    ]
     validation_set = [
         {
             "image_id": f"face/{i}",
@@ -214,7 +253,11 @@ def load_training_data(config):
         }
         for i, path in enumerate(validation_positive_paths)
     ] + [
-        {"image_id": f"nonface/{i}", "image": load_patch(path, base_size), "boxes": []}
+        {
+            "image_id": f"nonface/{i}",
+            "image": load_random_patch(path, base_size, rng),
+            "boxes": [],
+        }
         for i, path in enumerate(validation_negative_paths)
     ]
 

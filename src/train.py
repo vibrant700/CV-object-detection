@@ -209,6 +209,7 @@ def collect_hard_negatives(
     nonface_paths,
     detector_config,
     hard_negative_batch_limit,
+    per_image_limit,
     rng,
 ):
     """收集当前级联的 hard negatives
@@ -218,13 +219,15 @@ def collect_hard_negatives(
         nonface_paths: 无脸原图路径列表。
         detector_config: 检测配置，包含 feature_table_path、scale_step、step_base_pixels 等。
         hard_negative_batch_limit: 最多收集的负样本数量。
+        per_image_limit: 每张无脸图最多贡献的负样本数量。
         rng: 随机数生成器，用于每轮打乱无脸图扫描顺序。
     输出：
         负样本 patch 列表，每个为 24×24；数量不超过 hard_negative_batch_limit。
     说明：
         每轮按 rng 打乱路径后逐张读图并调用 detect.scan_image，
         使用返回的原始框（不做 NMS），窗口可能是 24×window_scale，
-        裁剪后 resize 到 24×24。
+        裁剪后 resize 到 24×24。每张图最多取 per_image_limit 个，
+        保证负样本分散在多张图上，避免只来自少数几张图造成过拟合。
     """
     base_size = int(cascade["base_size"])
     patches = []
@@ -232,6 +235,7 @@ def collect_hard_negatives(
     for index in rng.permutation(len(nonface_paths)):
         image = data.load_image(nonface_paths[index])
         scan = detect.scan_image(image, cascade, detector_config)
+        collected = 0
         for x, y, w, h, _score in scan.boxes:
             # 对范围做保证,不满足的直接舍弃
             x1, y1 = max(0, int(x)), max(0, int(y))
@@ -247,9 +251,12 @@ def collect_hard_negatives(
                 continue
             seen.add(key)
             patches.append(patch)
-            # 若达到上限则提前停止
+            collected += 1
+            # 若达到总上限则提前停止；否则达到本图上限后换下一张
             if len(patches) >= hard_negative_batch_limit:
                 return patches
+            if collected >= per_image_limit:
+                break
     return patches
 
 
@@ -329,6 +336,7 @@ def main(config):
     max_weak = int(train_cfg.get("maximum_weak_classifier_count", 200))
     weak_step = int(train_cfg.get("weak_classifier_step", 10))
     hard_neg_limit = int(train_cfg.get("hard_negative_batch_limit", 6000))
+    hard_neg_per_image = int(train_cfg.get("hard_negative_per_image_limit", 10))
     neg_update_mode = train_cfg.get("negative_update_mode", "replace")
     neg_pool_limit = int(train_cfg.get("negative_pool_limit", 20000))
     calib_iters = int(train_cfg.get("calibration_iterations", 12))
@@ -431,7 +439,8 @@ def main(config):
 
         # 4.2 用当前级联在无脸图上挖掘 hard negatives，更新负样本池
         new_negatives = collect_hard_negatives(
-            cascade, nonface_paths, detector_cfg, hard_neg_limit, rng
+            cascade, nonface_paths, detector_cfg, hard_neg_limit,
+            hard_neg_per_image, rng,
         )
         if not new_negatives:
             break
