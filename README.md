@@ -27,7 +27,7 @@ cache/                     # 可重建的中间产物（特征表等）
 
 1. 安装依赖。`python -m pip install numpy pillow`
 2. 将 CBCL 数据集解压到 `data/train/` 与 `data/test/`（含 `face/` 和 `non-face/` 子目录），`src/data.py` 会直接读取 `.pgm` / `.png` 并自动缩放到 24×24。
-3. 下载论文使用的 MIT + CMU 正脸测试图和关键点标注，放入 `data/`。[CMU 下载页](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)
+3. 整图测试时，解压 [MIT+CMU 原图](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)，并准备 [矩形框标注](https://vision.cs.utexas.edu/378h-spring2017/assignments/a5/A5.html)中的 `ground_truth_bboxes_face_only.txt`。
 4. 仓库已包含 Haar 特征表。需要重建时运行 `python scripts/features/prepare_features.py`。
 
 ## 快速开始
@@ -37,14 +37,22 @@ cache/                     # 可重建的中间产物（特征表等）
 
    **先检查 `config.json` 里的路径。** 按默认目录放数据时可以直接用。文件放在其他位置时，请把对应项改成自己的路径。相对路径以运行命令的目录为准，建议从仓库根目录运行。
    - **训练数据** `data.cbcl_train_dir` 指向处理后的 CBCL `train/`。`data.face_dir`、`data.nonface_dir`、`data.annotations_path` 指向级联校准和难负样本挖掘所需的整图及标注，训练时也会读取它们。
-   - **测试数据** `evaluate.cbcl_test_dir` 指向 CBCL `test/`。`test_data` 下的 `face_dir`、`nonface_dir`、`annotations_path` 用于整图评估。MIT + CMU 的原始关键点标注需先转换为矩形框 JSON，再配置到 `test_data`。
+   - **测试数据** CBCL 路径用 `test_data.test_dir`，MIT+CMU 路径用命令参数指定。
    - **模型与预测** 特征表或模型存放位置变动时，更新两处 `feature_table_path` 和 `output_model`。单图预测前，把 `detect.image_path` 改成自己的图片路径。
 3. **训练**：
    ```python
    from src.train import main
    main(config)
    ```
-4. **评估 / 预测**：`src/evaluate.py::main`、`src/detect.py::main`。
+4. **评估**：测分类窗口选 `cbcl`，测论文的正立整图选 `mit-cmu`。
+
+   ```sh
+   python -m src.evaluate --test-set cbcl
+   python -m src.evaluate --test-set mit-cmu --images data/mit_cmu/images/upright --annotations data/mit_cmu/annotations/ground_truth_bboxes_face_only.txt
+   ```
+
+   从仓库根目录运行，按本机替换图片和标注路径。需要时加 `--model` 指定权重，或加 `--config` 指定配置。整图结果默认写入 `output/evaluation/mit_cmu/`，可用 `--output-dir` 改路径。
+5. **预测**：`src/detect.py::main`。
 
 ## 文件与模型路径
 

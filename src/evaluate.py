@@ -3,8 +3,13 @@
 数据由 data 提供，检测由 detect 提供；本模块不依赖 train。
 """
 
+import argparse
 import json
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
+from itertools import repeat, tee
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +17,7 @@ import numpy as np
 from . import data, detect, feature
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
+MIT_CMU_FALSE_POSITIVE_COUNTS = (10, 31, 50, 65, 78, 95, 167, 422)
 
 
 # 一、内存结果数据结构
@@ -155,13 +161,14 @@ def evaluate_cascade_per_window(cascade, dataset, detector_config):
 # 四、测试侧评估与 ROC（含 NMS，训完模型后调用）
 
 
-def evaluate_detector(cascade, dataset, detector_config):
+def evaluate_detector(cascade, dataset, detector_config, *, workers=1):
     """测试侧评估：允许 NMS，返回每图检测结果。
 
     输入：
         cascade: 级联模型。
         dataset: 测试集，含图像和真值。
         detector_config: 检测配置，包含 iou_threshold。
+        workers: 并行处理独立图像的进程数。
     输出：
         (detection_rate, false_positive_count, detections_by_image)：
         detections_by_image 为按图分组的带分数检测框，供 ROC 使用。
@@ -176,17 +183,21 @@ def evaluate_detector(cascade, dataset, detector_config):
     detections_by_image = {}
 
     # 2. 逐图执行完整检测（含 NMS），并与真值框匹配统计 TP/FP
-    for idx, item in enumerate(dataset):
-        image_id = item.get("image_id", str(idx))
-        gt_boxes = item["boxes"]
-
-        dets = detect.detect_image(item["image"], cascade, detector_config)
-        detections_by_image[image_id] = dets
-
-        match = match_image_detections(dets, gt_boxes, match_iou)
-        total_tp += match.true_positive
-        total_fp += match.false_positive
-        total_gt += len(gt_boxes)
+    with ExitStack() as stack:
+        detect_map = map
+        if workers > 1:
+            detect_map = stack.enter_context(ProcessPoolExecutor(max_workers=workers)).map
+        samples, inputs = tee(dataset)
+        images = (item["image"] for item in inputs)
+        detections = detect_map(detect.detect_image, images, repeat(cascade), repeat(detector_config))
+        for idx, (item, dets) in enumerate(zip(samples, detections, strict=True)):
+            image_id = item.get("image_id", str(idx))
+            gt_boxes = item["boxes"]
+            detections_by_image[image_id] = dets
+            match = match_image_detections(dets, gt_boxes, match_iou)
+            total_tp += match.true_positive
+            total_fp += match.false_positive
+            total_gt += len(gt_boxes)
 
     # 3. 返回整体检出率、总误检数以及供 ROC 使用的每图检测框
     detection_rate = float(total_tp / total_gt) if total_gt else 1.0
@@ -205,7 +216,7 @@ def compute_roc(detections_by_image, ground_truth_by_image,
     输出：
         ROC 数据，包含每个误检数下的检出率。
     说明：
-        改变最终层分数阈值得到不同工作点，不使用训练集信息。
+        在已输出的检测框上按末层分数筛选，不重新扫描图像或放宽级联阈值。
     """
     # 1. 收集所有图像 ID、真值框总数和从高到低排列的候选分数阈值
     image_ids = sorted(set(detections_by_image) | set(ground_truth_by_image))
@@ -292,18 +303,97 @@ def evaluate_patches(cascade, split_dir, feature_table_path):
     )
 
 
-def main():
-    """测试集评估总入口。
+def evaluate_mit_cmu(cascade, model_path, config_path, detector_config,
+                     images_dir, annotations_path, output_dir, workers):
+    """在 MIT+CMU 整图上评估固定级联并保存指标和逐图框。"""
+    dataset = data.load_mit_cmu_test_set(images_dir, annotations_path)
+    dataset.sort(key=lambda item: item["image"].size, reverse=True)
+    recall, fp, detections = evaluate_detector(
+        cascade, dataset, detector_config, workers=workers
+    )
 
-    阶段：模型训练完成后的最终验收。
-    对象：config.json 中指定的模型文件与测试集目录。
-    原理：读取配置 -> 加载模型 -> 在测试集上统计检出率与误报率 -> 输出结果。
-    """
-    # 1. 从 config.json 读取模型、测试集和特征表路径
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    cascade = detect.load_cascade(config["output_model"])
+    ground_truth = {item["image_id"]: item["boxes"] for item in dataset}
+    face_count = sum(map(len, ground_truth.values()))
+    tp = round(recall * face_count)
+    fn = face_count - tp
+    match_iou = float(detector_config.get("match_iou_threshold", 0.5))
+    roc = compute_roc(detections, ground_truth, MIT_CMU_FALSE_POSITIVE_COUNTS, match_iou)
+    # 拒绝所有检测框的起点没有有限分数阈值。
+    roc["operating_points"][0]["threshold"] = None
+    summary = {
+        "test_set": "MIT+CMU upright (A/B/C)",
+        "images_dir": str(images_dir),
+        "annotations": str(annotations_path),
+        "image_count": len(dataset),
+        "face_count": face_count,
+        "model": str(model_path),
+        "config": str(config_path),
+        "detector_config": detector_config,
+        "match_iou_threshold": match_iou,
+        "stages": [
+            {
+                "stage": index,
+                "weak_classifier_count": len(stage["feature_ids"]),
+                "stage_threshold": stage["stage_threshold"],
+            }
+            for index, stage in enumerate(cascade["stages"], 1)
+        ],
+        "true_positives": tp,
+        "false_positives": fp,
+        "false_negatives": fn,
+        "recall": recall,
+        "precision": tp / (tp + fp) if tp + fp else 0.0,
+        "f1": 2 * tp / (2 * tp + fp + fn),
+        "false_positives_per_image": fp / len(dataset),
+        "roc": {
+            "method": "Score sweep over post-NMS detections; all cascade thresholds fixed",
+            **roc,
+        },
+    }
+    output_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        "summary.json": summary,
+        "per_image.json": {
+            image_id: {"ground_truth": boxes, "detections": detections[image_id]}
+            for image_id, boxes in ground_truth.items()
+        },
+    }
+    for filename, result in files.items():
+        (output_dir / filename).write_text(
+            json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+    print(f"检出率 {recall:.2%}，精确率 {summary['precision']:.2%}，误报 {fp}，漏检 {fn}")
+    print(f"结果保存在 {output_dir}")
 
-    # 2. 评估测试集并输出指标
+
+def main(argv=()):
+    """按命令行选择 CBCL 裁剪窗口或 MIT+CMU 整图测试。"""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--test-set", choices=("cbcl", "mit-cmu"), default="cbcl")
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
+    parser.add_argument("--model", type=Path, help="覆盖配置中的模型路径")
+    parser.add_argument("--images", type=Path, help="MIT+CMU 正立图解压目录")
+    parser.add_argument("--annotations", type=Path, help="MIT+CMU 矩形框标注文本")
+    parser.add_argument("--output-dir", type=Path, default=Path("output/evaluation/mit_cmu"))
+    parser.add_argument("--workers", type=int, default=1, help="整图检测进程数")
+    args = parser.parse_args(argv)
+    if args.test_set == "mit-cmu":
+        if args.images is None or args.annotations is None:
+            parser.error("MIT+CMU 需要指定 --images 和 --annotations")
+        if args.workers < 1:
+            parser.error("--workers 必须是正整数")
+
+    config = json.loads(args.config.read_text(encoding="utf-8"))
+    model_path = args.model if args.model is not None else Path(config["output_model"])
+    cascade = detect.load_cascade(model_path)
+    if args.test_set == "mit-cmu":
+        evaluate_mit_cmu(
+            cascade, model_path, args.config, config["detector"],
+            args.images, args.annotations, args.output_dir, args.workers,
+        )
+        return
+
     result = evaluate_patches(
         cascade,
         config["test_data"]["test_dir"],
@@ -314,3 +404,7 @@ def main():
         f"误报率: {result.false_positive_rate_per_window:.4f}, "
         f"误报数: {result.false_positive_count}, 窗口数: {result.windows_scanned}"
     )
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

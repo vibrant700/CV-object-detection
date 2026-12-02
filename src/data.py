@@ -281,3 +281,50 @@ def load_test_set(config):
     """
     base_size = int(config.get("base_size", 24))
     return load_patches(config["test_dir"], base_size)
+
+
+def load_mit_cmu_test_set(images_dir, annotations_path):
+    """读取 MIT+CMU 正立测试图及矩形框，返回整图评估所需的样本列表。
+
+    images_dir 是官方归档的解压根目录或本地 upright 目录。
+    annotations_path 的每行是文件名和矩形框的 x1 y1 x2 y2 坐标。
+    """
+    images_dir = Path(images_dir)
+    subsets = ("test", "test-low", "newtest")
+    if not all((images_dir / subset).is_dir() for subset in subsets):
+        subsets = ("A_CMU", "B_MIT", "C_CMU")
+    paths = []
+    for subset, expected_count in zip(subsets, (42, 23, 65)):
+        images = list_image_paths(images_dir / subset)
+        if len(images) != expected_count:
+            raise ValueError(f"{images_dir / subset} 应包含 {expected_count} 张图，找到 {len(images)} 张")
+        paths.extend(images)
+
+    names = {path.stem.casefold() for path in paths}
+    if len(names) != len(paths):
+        raise ValueError("MIT+CMU 图像文件名重复，无法唯一匹配标注")
+    boxes_by_name = {}
+    annotations_path = Path(annotations_path)
+    for line_number, line in enumerate(annotations_path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            filename, left, top, right, bottom = line.split()
+            x1, y1, x2, y2 = map(int, (left, top, right, bottom))
+        except ValueError:
+            raise ValueError(f"{annotations_path}:{line_number} 应为文件名和四个整数框坐标") from None
+        name = Path(filename).stem.casefold()
+        if name not in names or x2 <= x1 or y2 <= y1:
+            raise ValueError(f"{annotations_path}:{line_number} 图片名或框尺寸无效")
+        boxes_by_name.setdefault(name, []).append((x1, y1, x2 - x1, y2 - y1))
+    if not boxes_by_name:
+        raise ValueError(f"{annotations_path} 没有矩形框标注")
+
+    return [
+        {
+            "image_id": path.relative_to(images_dir).as_posix(),
+            "image": load_image(path),
+            "boxes": boxes_by_name.get(path.stem.casefold(), []),
+        }
+        for path in paths
+    ]
