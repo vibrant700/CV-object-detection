@@ -199,8 +199,8 @@ def load_training_data(config):
     对象：config["train_dir"] 指向的训练目录。
     原理：正样本只保留路径，每层训练时再随机采样并缩放到 base_size；
           负样本按 initial_negative_count 随机取一部分作为初始负样本；
-          验证集从正、负样本中各预留 val_ratio，固定用于层阈值校准；
-          同时返回全部无脸图路径，供 hard negative 每轮打乱后逐张扫描。
+          验证集优先读取独立的 validation_dir，否则从训练目录按比例预留；
+          只返回训练侧无脸图路径供 hard negative 挖掘。
     输入：
         config: 数据配置，包含 train_dir、base_size、val_ratio、seed、
                 positive_sample_count、initial_negative_count。
@@ -209,7 +209,7 @@ def load_training_data(config):
         positive_paths 为每层采样用的正样本路径；
         initial_negatives 为初始负样本 base_size×base_size patch 列表；
         validation_set 为固定验证集；
-        nonface_paths 为全部无脸图路径（不加载到内存）。
+        nonface_paths 为训练侧无脸图路径（不加载到内存）。
     """
     # 1. 读取配置、列出并打乱正负样本路径
     base_size = int(config.get("base_size", 24))
@@ -229,19 +229,28 @@ def load_training_data(config):
     order = rng.permutation(len(nonface_paths))
     nonface_paths = [nonface_paths[i] for i in order]
 
-    # 2. 预留固定验证正样本，其余路径留给每层随机采样
-    validation_positive_count = max(1, round(positive_sample_count * val_ratio))
-    validation_positive_paths = positive_paths[:validation_positive_count]
-    training_positive_paths = positive_paths[validation_positive_count:]
+    # 2. 独立验证目录固定校准样本，挖掘只扫描训练侧背景
+    if "validation_dir" in config:
+        validation_dir = Path(config["validation_dir"])
+        validation_positive_paths = list_image_paths(validation_dir / "face")
+        validation_negative_paths = list_image_paths(validation_dir / "non-face")
+        if not validation_positive_paths or not validation_negative_paths:
+            raise ValueError("验证目录中必须同时提供 face/ 与 non-face/ 图片")
+        training_positive_paths = positive_paths
+        mining_paths = nonface_paths
+        training_negative_paths = nonface_paths[:initial_negative_count]
+    else:
+        validation_positive_count = max(1, round(positive_sample_count * val_ratio))
+        validation_positive_paths = positive_paths[:validation_positive_count]
+        training_positive_paths = positive_paths[validation_positive_count:]
 
-    # 3. 随机选取初始负样本，并按同样比例划出验证负样本
-    initial_negative_count = min(initial_negative_count, len(nonface_paths))
-    selected_negative_paths = nonface_paths[:initial_negative_count]
-    validation_negative_count = round(initial_negative_count * val_ratio)
-    validation_negative_paths = selected_negative_paths[:validation_negative_count]
-    training_negative_paths = selected_negative_paths[validation_negative_count:]
+        selected_negative_paths = nonface_paths[:initial_negative_count]
+        validation_negative_count = round(len(selected_negative_paths) * val_ratio)
+        validation_negative_paths = selected_negative_paths[:validation_negative_count]
+        training_negative_paths = selected_negative_paths[validation_negative_count:]
+        mining_paths = nonface_paths[validation_negative_count:]
 
-    # 4. 加载初始负样本与固定验证集：正样本整图缩放，负样本随机裁剪
+    # 3. 加载初始负样本与固定验证集：正样本整图缩放，负样本随机裁剪
     initial_negatives = [
         load_random_patch(path, base_size, rng) for path in training_negative_paths
     ]
@@ -265,7 +274,7 @@ def load_training_data(config):
         training_positive_paths,
         initial_negatives,
         validation_set,
-        nonface_paths,
+        mining_paths,
     )
 
 
