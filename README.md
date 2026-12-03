@@ -204,7 +204,7 @@ prepare_features.py
 | 函数 | 作用 | 调用时机 | 输入 → 输出 |
 |---|---|---|---|
 | `load_cascade` | 加载模型 | 检测、评估 | `path` → `cascade` |
-| `cascade_score` | 逐层级联判断并返回分数 | `scan_image` 每窗口 | `cascade, feature_evaluator` → `(accepted, score)` |
+| `cascade_score` | 逐层级联判断并返回分数 | `evaluate_patches` 每窗口 | `cascade, feature_evaluator` → `(accepted, score)` |
 | `scan_image` | 多尺度扫描 | `detect_image`；挖负样本 | `image, cascade, config` → `ScanResult(boxes, windows_scanned)` |
 | `detect_image` | scan_image + NMS | 用户检测；评估 | `image, cascade, config` → 最终框列表 |
 | `main` | 预测入口 | 入口 | 配置 → 结果 |
@@ -233,7 +233,7 @@ prepare_features.py
 - **特征枚举**：离线一次，特征表用紧凑数组，不在训练/检测时重复枚举。
 - **特征求值**：批量计算，用高级索引读取角点；训练用 `training_feature_count` 控制列数，必要时再按样本/特征分块；检测只算当前层需要的特征；窗口标准差每窗口只算一次。
 - **AdaBoost**：按特征排序 + 前缀和找阈值；排序索引复用；权重和投票向量化；正样本特征值缓存。
-- **检测**：整图积分图复用；级联早停；`scan_image` 统计 `windows_scanned`；NMS 用分数和向量化 IoU 矩阵。
+- **检测**：整图积分图复用；`scan_image` 每尺度把窗口按 chunk 批量向量化求值，级联早停用存活掩码实现；`windows_scanned` 按窗口位置统计；NMS 用分数和向量化 IoU 矩阵。
 - **内存**：图像 uint8、特征矩阵 float32；全量 162,336 特征 × 万级样本约 9.3 GiB，不能直接全量 `np.stack`；不要落盘特征值矩阵；hard negatives 去重限量。
 - **避免**：每窗口重建积分图、逐像素 Python 循环、每轮重算特征值、检测时先算全部特征。
 
