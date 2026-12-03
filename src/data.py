@@ -81,22 +81,12 @@ def load_patch(path, size):
     return np.array(resized, dtype=np.uint8)
 
 
-def load_random_patch(path, size, rng):
-    """从单张图片中随机裁一个正方形窗口并缩放到 size×size。
+def _random_patch_from_image(image, size, rng):
+    """从已加载的图像中随机裁一个正方形窗口并缩放到 size×size。
 
-    阶段：构造初始负样本与验证负样本。
-    对象：任意尺寸的无脸原图。
-    原理：窗口边长在 [size, min(H, W)] 上按对数均匀采样（近似检测时的
-          多尺度分布），位置均匀随机；小图退化为整图缩放。
-          与 hard negative 的 24×24 裁剪窗口保持同一分布。
-    输入：
-        path: 图片路径。
-        size: 输出边长与最小窗口边长。
-        rng: numpy 随机数生成器。
-    输出：
-        size×size 的 uint8 灰度 patch。
+    与 load_random_patch 的裁剪分布完全一致，只是复用已读入的图像，
+    供一张图裁剪多个 patch 时避免重复读盘。
     """
-    image = load_image(path)
     height, width = image.shape
     max_side = min(height, width)
     if max_side <= size:
@@ -116,6 +106,60 @@ def load_random_patch(path, size, rng):
         (size, size), Image.Resampling.BILINEAR
     )
     return np.array(resized, dtype=np.uint8)
+
+
+def load_random_patch(path, size, rng):
+    """从单张图片中随机裁一个正方形窗口并缩放到 size×size。
+
+    阶段：构造初始负样本与验证负样本。
+    对象：任意尺寸的无脸原图。
+    原理：窗口边长在 [size, min(H, W)] 上按对数均匀采样（近似检测时的
+          多尺度分布），位置均匀随机；小图退化为整图缩放。
+          与 hard negative 的 24×24 裁剪窗口保持同一分布。
+    输入：
+        path: 图片路径。
+        size: 输出边长与最小窗口边长。
+        rng: numpy 随机数生成器。
+    输出：
+        size×size 的 uint8 灰度 patch。
+    """
+    return _random_patch_from_image(load_image(path), size, rng)
+
+
+def load_random_patches(path, count, size, rng):
+    """从单张图片中随机裁 count 个互不相同的窗口。
+
+    阶段：构造验证集负样本。
+    对象：任意尺寸的无脸原图。
+    原理：只读盘一次，重复调用 _random_patch_from_image，并按像素内容去重。
+          小图（min(H, W) <= size）只能产生 1 个不同 patch，因此返回值
+          可能少于 count；count 是上限而不是保证。
+    输入：
+        path: 图片路径。
+        count: 每张图最多贡献的 patch 数。
+        size: 输出边长与最小窗口边长。
+        rng: numpy 随机数生成器。
+    输出：
+        不超过 count 个 size×size 的 uint8 灰度 patch 列表。
+    """
+    count = max(0, int(count))
+    if count == 0:
+        return []
+
+    image = load_image(path)
+    patches = []
+    seen = set()
+    max_attempts = max(count * 8, count + 8)
+    for _ in range(max_attempts):
+        if len(patches) >= count:
+            break
+        patch = _random_patch_from_image(image, size, rng)
+        key = patch.tobytes()
+        if key in seen:
+            continue
+        seen.add(key)
+        patches.append(patch)
+    return patches
 
 
 # 二、样本目录加载与划分
@@ -192,33 +236,57 @@ def load_patches(split_dir, base_size, deduplicate=False):
     return tuple(result)
 
 
-def load_training_data(config):
+def load_training_data(data_config, paths_config):
     """加载训练与验证数据。
 
     阶段：级联训练开始前（train.main 第一步）。
-    对象：config["train_dir"] 指向的训练目录。
+    对象：paths_config["train_dir"] 指向的训练目录。
     原理：正样本只保留路径，每层训练时再随机采样并缩放到 base_size；
-          负样本按 initial_negative_count 随机取一部分作为初始负样本；
-          验证集优先读取独立的 validation_dir，否则从训练目录按比例预留；
-          只返回训练侧无脸图路径供 hard negative 挖掘。
+          无脸图按图像切分为三段：整图扫描验证集、patch 校准集、初始负样本，
+          剩余图像作为 hard negative 挖掘池；
+          扫描图与校准图不会进入挖掘池，避免验证集泄漏；
+          patch 校准集每张图最多贡献 validation_negative_crops_per_image 个裁剪。
     输入：
-        config: 数据配置，包含 train_dir、base_size、val_ratio、seed、
-                positive_sample_count、initial_negative_count。
+        data_config: 数据切分与采样配置，包含 base_size、seed、
+                     positive_sample_count、initial_negative_count、
+                     validation_positive_ratio、validation_negative_image_count、
+                     validation_negative_crops_per_image、
+                     validation_scan_image_count。
+        paths_config: 路径配置，包含 train_dir 与可选 validation_dir。
     输出：
-        (positive_paths, initial_negatives, validation_set, nonface_paths)：
+        (positive_paths, initial_negatives, validation_set,
+         scan_validation_set, nonface_paths)：
         positive_paths 为每层采样用的正样本路径；
         initial_negatives 为初始负样本 base_size×base_size patch 列表；
-        validation_set 为固定验证集；
-        nonface_paths 为训练侧无脸图路径（不加载到内存）。
+        validation_set 为固定 patch 校准集（负样本带 group）；
+        scan_validation_set 为整图扫描验证集（无真值框的整图）；
+        nonface_paths 为训练侧无脸图路径（仅挖掘池，不加载到内存）。
     """
     # 1. 读取配置、列出并打乱正负样本路径
-    base_size = int(config.get("base_size", 24))
-    val_ratio = float(config.get("val_ratio", 0.2))
-    positive_sample_count = max(1, int(config.get("positive_sample_count", 5000)))
-    initial_negative_count = max(1, int(config.get("initial_negative_count", 5000)))
-    rng = np.random.default_rng(config.get("seed", 42))
+    base_size = int(data_config.get("base_size", 24))
+    validation_positive_ratio = float(
+        data_config.get("validation_positive_ratio", 0.2)
+    )
+    positive_sample_count = max(
+        1, int(data_config.get("positive_sample_count", 5000))
+    )
+    initial_negative_count = max(
+        1, int(data_config.get("initial_negative_count", 5000))
+    )
+    validation_negative_image_count = int(data_config.get(
+        "validation_negative_image_count",
+        max(1, round(initial_negative_count * validation_positive_ratio)),
+    ))
+    validation_negative_image_count = max(1, validation_negative_image_count)
+    validation_negative_crops_per_image = max(
+        1, int(data_config.get("validation_negative_crops_per_image", 1))
+    )
+    validation_scan_image_count = max(
+        0, int(data_config.get("validation_scan_image_count", 0))
+    )
+    rng = np.random.default_rng(data_config.get("seed", 42))
 
-    train_dir = Path(config["train_dir"])
+    train_dir = Path(paths_config["train_dir"])
     positive_paths = list_image_paths(train_dir / "face")
     nonface_paths = list_image_paths(train_dir / "non-face")
     if not positive_paths or not nonface_paths:
@@ -229,8 +297,13 @@ def load_training_data(config):
     order = rng.permutation(len(nonface_paths))
     nonface_paths = [nonface_paths[i] for i in order]
 
-    # 2. 独立验证目录固定校准样本，挖掘只扫描训练侧背景
-    validation_dir = config.get("validation_dir")
+    # 2. 无脸图按同一 offset 切分：扫描验证 -> patch 校准 -> 初始负样本 -> 挖掘池
+    if validation_scan_image_count > len(nonface_paths):
+        raise ValueError("validation_scan_image_count 超过无脸图数量")
+    scan_negative_paths = nonface_paths[:validation_scan_image_count]
+    offset = validation_scan_image_count
+
+    validation_dir = paths_config.get("validation_dir")
     if validation_dir is not None:
         validation_dir = Path(validation_dir)
         validation_positive_paths = list_image_paths(validation_dir / "face")
@@ -238,20 +311,26 @@ def load_training_data(config):
         if not validation_positive_paths or not validation_negative_paths:
             raise ValueError("验证目录中必须同时提供 face/ 与 non-face/ 图片")
         training_positive_paths = positive_paths
-        mining_paths = nonface_paths
-        training_negative_paths = nonface_paths[:initial_negative_count]
     else:
-        validation_positive_count = max(1, round(positive_sample_count * val_ratio))
+        validation_positive_count = max(
+            1, round(positive_sample_count * validation_positive_ratio)
+        )
         validation_positive_paths = positive_paths[:validation_positive_count]
         training_positive_paths = positive_paths[validation_positive_count:]
 
-        selected_negative_paths = nonface_paths[:initial_negative_count]
-        validation_negative_count = round(len(selected_negative_paths) * val_ratio)
-        validation_negative_paths = selected_negative_paths[:validation_negative_count]
-        training_negative_paths = selected_negative_paths[validation_negative_count:]
-        mining_paths = nonface_paths[validation_negative_count:]
+        if offset + validation_negative_image_count > len(nonface_paths):
+            raise ValueError("validation_negative_image_count 超过剩余无脸图数量")
+        validation_negative_paths = nonface_paths[
+            offset:offset + validation_negative_image_count
+        ]
+        offset += validation_negative_image_count
 
-    # 3. 加载初始负样本与固定验证集：正样本整图缩放，负样本随机裁剪
+    if offset + initial_negative_count > len(nonface_paths):
+        raise ValueError("initial_negative_count 超过剩余无脸图数量")
+    training_negative_paths = nonface_paths[offset:offset + initial_negative_count]
+    mining_paths = nonface_paths[offset:]
+
+    # 3. 加载初始负样本与 patch 校准集：正样本整图缩放，负样本随机裁剪
     initial_negatives = [
         load_random_patch(path, base_size, rng) for path in training_negative_paths
     ]
@@ -262,35 +341,53 @@ def load_training_data(config):
             "boxes": [(0, 0, base_size, base_size)],
         }
         for i, path in enumerate(validation_positive_paths)
-    ] + [
+    ]
+    for i, path in enumerate(validation_negative_paths):
+        group = f"nonface/{i}"
+        patches = load_random_patches(
+            path, validation_negative_crops_per_image, base_size, rng
+        )
+        validation_set.extend(
+            {
+                "image_id": f"{group}/{j}",
+                "group": group,
+                "image": patch,
+                "boxes": [],
+            }
+            for j, patch in enumerate(patches)
+        )
+
+    # 4. 加载整图扫描验证集：只含无脸整图，不做裁剪
+    scan_validation_set = [
         {
-            "image_id": f"nonface/{i}",
-            "image": load_random_patch(path, base_size, rng),
+            "image_id": f"scan/{i}",
+            "image": load_image(path),
             "boxes": [],
         }
-        for i, path in enumerate(validation_negative_paths)
+        for i, path in enumerate(scan_negative_paths)
     ]
 
     return (
         training_positive_paths,
         initial_negatives,
         validation_set,
+        scan_validation_set,
         mining_paths,
     )
 
 
-def load_test_set(config):
+def load_test_set(test_dir, base_size=24):
     """加载测试集。
 
-    阶段：模型训练完成后的测试评估（evaluate.main）。
-    对象：config["test_dir"] 指向的测试目录。
+    阶段：模型训练完成后的测试评估。
+    对象：test_dir 指向的测试目录。
     输入：
-        config: 测试集配置，包含 test_dir 和可选 base_size。
+        test_dir: 测试目录（含 face/ 与 non-face/）。
+        base_size: 目标窗口边长。
     输出：
         (positives, negatives) 测试正负样本列表。
     """
-    base_size = int(config.get("base_size", 24))
-    return load_patches(config["test_dir"], base_size)
+    return load_patches(test_dir, base_size)
 
 
 def load_mit_cmu_test_set(images_dir, annotations_path):

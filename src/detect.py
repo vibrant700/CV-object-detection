@@ -2,7 +2,7 @@
 
 框表示：box = (x, y, w, h, score)，坐标均为原图坐标。
 检测配置包含 scale_step、step_base_pixels、min_window_pixels、
-max_window_pixels、feature_table_path 和 iou_threshold。
+max_window_pixels、feature_table_path 和 nms_iou_threshold。
 
 特征由 feature 计算；图像由 data 加载。
 这是系统中唯一的多尺度实现；训练验证和 negative 收集都调用它。
@@ -350,7 +350,7 @@ def detect_image(image, cascade, config):
         return []
 
     # 2. 拆出所有框的角点坐标与面积，按分数从高到低排序
-    iou_threshold = float(config.get("iou_threshold", 0.3))
+    iou_threshold = float(config.get("nms_iou_threshold", 0.3))
     arr = np.asarray(boxes, dtype=np.float64)
     x1, y1 = arr[:, 0], arr[:, 1]
     x2, y2 = x1 + arr[:, 2], y1 + arr[:, 3]
@@ -394,14 +394,14 @@ def main():
     """
     # 1. 从项目根目录的 config.json 读取模型、图片和检测配置
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    model_path = config["output_model"]
-    image_path = config["detect"]["image_path"]
-    detector_config = config["detector"]
+    paths_cfg = config["paths"]
+    model_path = paths_cfg["output_model"]
+    image_path = config["prediction"]["image_path"]
+    detector_config = dict(config["detector"])
+    detector_config.setdefault("feature_table_path", paths_cfg["feature_table"])
 
     # 2. 加载模型与灰度图，执行检测并输出最终框
     cascade = load_cascade(model_path)
     image = data.load_image(image_path)
-    boxes = detect_image(image, cascade, detector_config)
-    print(f"检测到 {len(boxes)} 个人脸框：{boxes}")
     boxes = detect_image(image, cascade, detector_config)
     print(f"检测到 {len(boxes)} 个人脸框：{boxes}")

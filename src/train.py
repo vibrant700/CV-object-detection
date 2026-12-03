@@ -11,10 +11,16 @@ from pathlib import Path
 
 import numpy as np
 
-from . import data, detect, evaluate, feature
+from . import data, detect, evaluate, feature, progress
 
 
 _GPU_BACKEND = None
+# 最近一次训练的非异常停止原因，供日志脚本读取
+STOP_REASON = None
+
+
+def _log(message):
+    progress.log(message)
 
 
 def _gpu_backend():
@@ -302,53 +308,89 @@ def main(config):
     """训练主循环。
 
     输入：
-        config: 训练配置字典，包含 data、train、detector、output_model。
-        output_model 省略时默认使用 model/cascade.npz。
+        config: 训练配置字典，包含 paths、data、training、detector。
+        paths.output_model 省略时默认使用 model/cascade.npz。
     输出：
         无（把训练好的模型保存到磁盘）。
 
     流程：
         1. 读取配置，用 data.load_training_data 获取正样本路径、初始负样本、
-           验证集和无脸图路径；
+           patch 校准集、整图扫描验证集和挖掘池；
         2. 加载特征表和元数据，选择训练特征子集；
         3. 外层循环：
            - 每层从正样本路径中随机采样并缩放到 base_size，计算特征矩阵；
            - 组装“正样本 + 当前负样本”的特征矩阵；
-           - 内层循环训练 stage，逐步增加弱分类器数量，直到该层误检达标；
-           - 在验证集上校准新 stage 的阈值；
-           - 逐窗口评估总检出率/误检率；
+           - 内层循环训练 stage：patch 还有分辨力时用 patch 判据，
+             patch 饱和后改用整图扫描集做每层减半判据；
+           - 在 patch 校准集上校准新 stage 的阈值；
+           - 每层接受后在整图扫描集上评估 FPR，上界达标才停止；
            - 未达标则调用 collect_hard_negatives 打乱无脸图路径收集难负样本；
         4. 调用 save_cascade 保存模型。
     """
-    # 1. 读取训练与检测配置
-    train_cfg = config["train"]
+    # 1. 读取训练、数据与路径配置
+    global STOP_REASON
+    STOP_REASON = None
+    training_cfg = config["training"]
+    data_cfg = config["data"]
+    paths_cfg = config["paths"]
     detector_cfg = dict(config["detector"])
-    feature_table_path = train_cfg["feature_table_path"]
+    feature_table_path = paths_cfg["feature_table"]
     detector_cfg.setdefault("feature_table_path", feature_table_path)
 
-    base_size = int(train_cfg.get("base_size", 24))
-    training_feature_count = int(train_cfg.get("training_feature_count", 40000))
-    target_fpr = float(train_cfg["target_false_positive_rate_per_window"])
-    stage_fpr_target = float(train_cfg["per_stage_false_positive_target"])
-    stage_dr_target = float(train_cfg["per_stage_detection_target"])
-    max_stages = int(train_cfg.get("maximum_stage_count", 38))
-    init_weak = int(train_cfg.get("initial_weak_classifier_count", 2))
-    max_weak = int(train_cfg.get("maximum_weak_classifier_count", 200))
-    weak_step = int(train_cfg.get("weak_classifier_step", 10))
-    hard_neg_limit = int(train_cfg.get("hard_negative_batch_limit", 6000))
-    hard_neg_per_image = int(train_cfg.get("hard_negative_per_image_limit", 10))
-    neg_update_mode = train_cfg.get("negative_update_mode", "replace")
-    neg_pool_limit = int(train_cfg.get("negative_pool_limit", 20000))
-    calib_iters = int(train_cfg.get("calibration_iterations", 12))
-    prev_fpr = float(train_cfg.get("initial_false_positive_rate_per_window", 1.0))
-    output_model_path = config.get("output_model", "model/cascade.npz")
+    base_size = int(data_cfg.get("base_size", 24))
+    training_feature_count = int(training_cfg.get("feature_count", 40000))
+    target_fpr = float(training_cfg["target_window_false_positive_rate"])
+    stage_fpr_target = float(training_cfg["stage_false_positive_ratio"])
+    stage_dr_target = float(training_cfg["stage_detection_ratio"])
+    max_stages = int(training_cfg.get("max_stage_count", 20))
+    init_weak = int(training_cfg.get("weak_classifier_initial_count", 2))
+    max_weak = int(training_cfg.get("weak_classifier_max_count", 200))
+    weak_step = int(training_cfg.get("weak_classifier_step", 10))
+    hard_neg_limit = int(training_cfg.get("hard_negative_batch_limit", 6000))
+    hard_neg_per_image = int(
+        training_cfg.get("hard_negative_per_image_limit", 10)
+    )
+    neg_update_mode = training_cfg.get(
+        "hard_negative_update_mode", "replace"
+    )
+    neg_pool_limit = int(training_cfg.get("hard_negative_pool_limit", 20000))
+    hard_neg_min_count = max(
+        0, int(training_cfg.get("hard_negative_min_count", 0))
+    )
+    hard_neg_shortfall_action = training_cfg.get(
+        "hard_negative_shortfall_action", "stop"
+    )
+    if hard_neg_shortfall_action not in {"stop", "supplement", "train"}:
+        raise ValueError(
+            "hard_negative_shortfall_action 必须是 "
+            "stop、supplement 或 train"
+        )
+    calib_iters = int(
+        training_cfg.get("threshold_calibration_iterations", 12)
+    )
+    previous_patch_fpr = float(
+        training_cfg.get("initial_window_false_positive_rate", 1.0)
+    )
+    confidence = float(
+        training_cfg.get("false_positive_rate_confidence_level", 0.95)
+    )
+    patch_gate_min_events = max(
+        1, int(training_cfg.get("patch_gate_min_events", 5))
+    )
+    output_model_path = paths_cfg.get("output_model", "model/cascade.npz")
 
     # 2. 加载数据、特征表与元数据，挑选训练特征子集
-    data_cfg = config["data"]
-    positive_paths, initial_negatives, validation_set, nonface_paths = (
-        data.load_training_data(data_cfg)
+    (
+        positive_paths,
+        initial_negatives,
+        validation_set,
+        scan_validation_set,
+        nonface_paths,
+    ) = data.load_training_data(data_cfg, paths_cfg)
+    seed = int(data_cfg.get("seed", 42))
+    positive_sample_count = max(
+        1, int(data_cfg.get("positive_sample_count", 5000))
     )
-    positive_sample_count = max(1, int(data_cfg.get("positive_sample_count", 5000)))
     rng = np.random.default_rng(data_cfg.get("seed", 42))
     feature_table = feature.load_feature_table(feature_table_path)
     metadata = feature.load_feature_table_metadata(feature_table_path)
@@ -375,22 +417,23 @@ def main(config):
         )
 
     def evaluate_current():
-        ev = evaluate.evaluate_cascade_per_window(cascade, validation_set, detector_cfg)
-        return ev.detection_rate, ev.false_positive_rate_per_window
+        return evaluate.evaluate_cascade_per_window(
+            cascade, validation_set, detector_cfg
+        )
 
     def calibrate_stage(stage, target_dr):
-        """二分搜索当前层阈值，使验证集累计检出率达到 target_dr。"""
+        """二分搜索当前层阈值，使 patch 校准集累计检出率达到 target_dr。"""
         high = float(stage["stage_threshold"])
-        dr, fpr = evaluate_current()
-        if dr >= target_dr:
-            return dr, fpr
+        current = evaluate_current()
+        if current.detection_rate >= target_dr:
+            return current
 
         low, best_thr = 0.0, 0.0
         for _ in range(calib_iters):
             mid = (low + high) / 2.0
             stage["stage_threshold"] = mid
-            dr, _ = evaluate_current()
-            if dr >= target_dr:
+            current = evaluate_current()
+            if current.detection_rate >= target_dr:
                 best_thr, low = mid, mid
             else:
                 high = mid
@@ -400,9 +443,10 @@ def main(config):
     # 3. 初始化负样本池；正样本在每层训练前重新采样
     negatives = list(initial_negatives)
 
-    # 4. 级联外层循环：逐层训练 stage、校准阈值、挖掘 hard negatives
-    fpr, prev_dr = float("inf"), 1.0
-    while fpr > target_fpr and len(cascade["stages"]) < max_stages:
+    # 4. 级联外层循环：训练 stage、校准阈值、扫描门控、挖掘 hard negatives
+    previous_dr = 1.0
+    previous_scan_fpr = None
+    while len(cascade["stages"]) < max_stages:
         # 4.0 每层随机采样正样本并缩放，计算其特征矩阵
         positive_patches = data.sample_patches(
             positive_paths, positive_sample_count, base_size, rng
@@ -416,33 +460,238 @@ def main(config):
             [positive_labels, np.zeros(len(negatives), dtype=np.int32)]
         )
 
-        # 4.1 内层循环：逐步增加弱分类器数量，直到该层检出率与误检率同时达标
+        # 4.1 内层循环：patch 还有分辨力时用 patch 判据；
+        #     patch 饱和后改用整图扫描集做每层减半判据。
         weak_count = init_weak
+        candidate_scan = None
+        candidate_scan_upper = None
         while True:
+            stage_index = len(cascade["stages"]) + 1
+            dr_target = stage_dr_target * previous_dr
+            patch_target = stage_fpr_target * previous_patch_fpr
+            scan_target = (
+                stage_fpr_target * previous_scan_fpr
+                if previous_scan_fpr is not None
+                else None
+            )
+            target_text = (
+                f"targets dr>={dr_target:.6f} "
+                f"patch_fpr<={patch_target:.6g}"
+            )
+            if scan_target is not None:
+                target_text += f" scan_fpr<={scan_target:.6g}"
+            target_text += f" stop<={target_fpr:.6g}"
+            _log(
+                f"stage={stage_index} weak={weak_count} train_start "
+                f"{target_text}"
+            )
             stage = train_stage(
                 feature_matrix, labels, weak_count, training_feature_ids
             )
             cascade["stages"].append(stage)
-            dr, fpr = calibrate_stage(stage, stage_dr_target * prev_dr)
+            current = calibrate_stage(stage, dr_target)
+            dr = current.detection_rate
+            patch_fpr = current.false_positive_rate_per_negative_window
+            candidate_scan = None
+            candidate_scan_upper = None
+            _log(
+                f"stage={stage_index} weak={weak_count} train_end "
+                f"dr={dr:.6f}/{dr_target:.6f} "
+                f"neg_fp={current.negative_false_positive_count} "
+                f"neg_windows={current.negative_windows_scanned} "
+                f"neg_fpr={patch_fpr:.6g} "
+                f"threshold={float(stage['stage_threshold']):.6g}"
+            )
 
-            if fpr <= stage_fpr_target * prev_fpr and dr >= stage_dr_target * prev_dr:
+            previous_patch_events = (
+                previous_patch_fpr * current.negative_windows_scanned
+            )
+            use_patch_gate = (
+                previous_patch_events >= patch_gate_min_events
+                or not scan_validation_set
+                or previous_scan_fpr is None
+            )
+            if use_patch_gate:
+                gate_target = patch_target
+                gate_ok = patch_fpr <= gate_target
+                dr_ok = dr >= dr_target
+                if gate_ok and dr_ok:
+                    _log(
+                        f"stage={stage_index} weak={weak_count} "
+                        f"decision=accept gate=patch "
+                        f"neg_fpr_target={gate_target:.6g}"
+                    )
+                    break
+                next_weak = min(weak_count + weak_step, max_weak)
+                if weak_count >= max_weak:
+                    _log(
+                        f"stage={stage_index} weak={weak_count} "
+                        f"decision=fail gate=patch "
+                        f"reason=max_weak_classifiers"
+                    )
+                    raise RuntimeError(
+                        "当前层无法同时达到误检率和检出率目标"
+                    )
+                _log(
+                    f"stage={stage_index} weak={weak_count} "
+                    f"decision=retry gate=patch "
+                    f"neg_fpr_target={gate_target:.6g} "
+                    f"next_weak={next_weak}"
+                )
+                cascade["stages"].pop()
+                weak_count = next_weak
+                continue
+
+            _log(
+                f"stage={stage_index} weak={weak_count} "
+                f"scan_start images={len(scan_validation_set)} "
+                f"reason=gate"
+            )
+            candidate_scan = evaluate.evaluate_cascade_on_images(
+                cascade, scan_validation_set, detector_cfg
+            )
+            candidate_scan_upper = (
+                evaluate.false_positive_rate_upper_bound(
+                    candidate_scan, confidence=confidence, seed=seed
+                )
+            )
+            _log(
+                f"stage={stage_index} scan_end "
+                f"scan_fp={candidate_scan.false_positive_count} "
+                f"scan_windows={candidate_scan.windows_scanned} "
+                f"scan_fpr={candidate_scan.false_positive_rate_per_window:.6g} "
+                f"scan_fpr_upper={candidate_scan_upper:.6g} "
+                f"target={target_fpr:.6g}"
+            )
+            gate_target = scan_target
+            gate_ok = (
+                candidate_scan.false_positive_rate_per_window
+                <= gate_target
+            )
+            dr_ok = dr >= dr_target
+            if gate_ok and dr_ok:
+                _log(
+                    f"stage={stage_index} weak={weak_count} "
+                    f"decision=accept gate=scan "
+                    f"scan_fpr_target={gate_target:.6g}"
+                )
                 break
+            next_weak = min(weak_count + weak_step, max_weak)
             if weak_count >= max_weak:
-                raise RuntimeError("当前层无法同时达到误检率和检出率目标")
-
+                _log(
+                    f"stage={stage_index} weak={weak_count} "
+                    f"decision=fail gate=scan "
+                    f"reason=max_weak_classifiers"
+                )
+                raise RuntimeError(
+                    "当前层无法同时达到误检率和检出率目标"
+                )
+            _log(
+                f"stage={stage_index} weak={weak_count} "
+                f"decision=retry gate=scan "
+                f"scan_fpr_target={gate_target:.6g} "
+                f"next_weak={next_weak}"
+            )
             cascade["stages"].pop()
-            weak_count = min(weak_count + weak_step, max_weak)
+            weak_count = next_weak
 
-        prev_fpr, prev_dr = fpr, dr
-        if fpr <= target_fpr:
+        accepted_stage = len(cascade["stages"])
+        previous_patch_fpr, previous_dr = patch_fpr, dr
+
+        # 4.2 整图扫描验收：上界达到绝对目标才停止
+        scan_evaluation = candidate_scan
+        scan_upper = candidate_scan_upper
+        if scan_validation_set and scan_evaluation is None:
+            _log(
+                f"stage={accepted_stage} scan_start "
+                f"images={len(scan_validation_set)} reason=stop"
+            )
+            scan_evaluation = evaluate.evaluate_cascade_on_images(
+                cascade, scan_validation_set, detector_cfg
+            )
+            scan_upper = evaluate.false_positive_rate_upper_bound(
+                scan_evaluation, confidence=confidence, seed=seed
+            )
+            _log(
+                f"stage={accepted_stage} scan_end "
+                f"scan_fp={scan_evaluation.false_positive_count} "
+                f"scan_windows={scan_evaluation.windows_scanned} "
+                f"scan_fpr={scan_evaluation.false_positive_rate_per_window:.6g} "
+                f"scan_fpr_upper={scan_upper:.6g} "
+                f"target={target_fpr:.6g}"
+            )
+        if scan_evaluation is not None:
+            previous_scan_fpr = (
+                scan_evaluation.false_positive_rate_per_window
+            )
+            if scan_upper <= target_fpr:
+                _log(
+                    f"stop reason=target_fpr stage={accepted_stage} "
+                    f"scan_fpr_upper={scan_upper:.6g}"
+                )
+                break
+        elif not scan_validation_set:
+            patch_upper = evaluate.false_positive_rate_upper_bound(
+                current, confidence=confidence, seed=seed
+            )
+            if patch_upper <= target_fpr:
+                _log(
+                    f"stop reason=target_fpr stage={accepted_stage} "
+                    f"patch_fpr_upper={patch_upper:.6g}"
+                )
+                break
+        if len(cascade["stages"]) >= max_stages:
+            _log(f"stop reason=stage_limit stage={accepted_stage}")
             break
 
-        # 4.2 用当前级联在无脸图上挖掘 hard negatives，更新负样本池
+        # 4.3 用当前级联在无脸图上挖掘 hard negatives，更新负样本池
+        _log(
+            f"stage={accepted_stage} mining_start "
+            f"images={len(nonface_paths)} limit={hard_neg_limit}"
+        )
         new_negatives = collect_hard_negatives(
             cascade, nonface_paths, detector_cfg, hard_neg_limit,
             hard_neg_per_image, rng,
         )
+        _log(
+            f"stage={accepted_stage} mining_end "
+            f"hard_negatives={len(new_negatives)}"
+        )
+        if len(new_negatives) < hard_neg_min_count:
+            shortfall = hard_neg_min_count - len(new_negatives)
+            _log(
+                f"stage={accepted_stage} hard_negatives={len(new_negatives)} "
+                f"below_min={hard_neg_min_count} "
+                f"action={hard_neg_shortfall_action}"
+            )
+            if hard_neg_shortfall_action == "stop":
+                STOP_REASON = "too_few_hard_negatives"
+                _log(
+                    f"stop reason=too_few_hard_negatives "
+                    f"stage={accepted_stage}"
+                )
+                break
+            if hard_neg_shortfall_action == "supplement":
+                seen = {patch.tobytes() for patch in new_negatives}
+                supplement = []
+                candidates = list(negatives) + list(initial_negatives)
+                for index in rng.permutation(len(candidates)):
+                    patch = candidates[index]
+                    key = patch.tobytes()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    supplement.append(patch)
+                    if len(supplement) >= shortfall:
+                        break
+                new_negatives = list(new_negatives) + supplement
+                _log(
+                    f"stage={accepted_stage} supplemented={len(supplement)} "
+                    f"hard_negatives={len(new_negatives)}"
+                )
         if not new_negatives:
+            STOP_REASON = "no_hard_negatives"
+            _log(f"stop reason=no_hard_negatives stage={accepted_stage}")
             break
         if neg_update_mode == "merge":
             negatives = (negatives + new_negatives)[-neg_pool_limit:]
@@ -451,3 +700,4 @@ def main(config):
 
     # 5. 保存最终级联模型
     save_cascade(cascade, output_model_path)
+    _log(f"saved stages={len(cascade['stages'])} model={output_model_path}")

@@ -33,17 +33,24 @@ cache/                     # 可重建的中间产物（特征表等）
 ## 快速开始
 
 1. 按上面的步骤准备数据和特征表。
-2. **配置**：`train.feature_table_path` 和 `detector.feature_table_path` 指向同一张特征表；`output_model` 默认为 `model/cascade.npz`，建议显式写出。
+2. **配置**：特征表统一放在 `paths.feature_table`，模型路径放在 `paths.output_model`；两者都有默认值。
 
    **先检查 `config.json` 里的路径。** 按默认目录放数据时可以直接用。文件放在其他位置时，请把对应项改成自己的路径。相对路径以运行命令的目录为准，建议从仓库根目录运行。
-   - **训练数据** 把 `data.train_dir` 和 `data.validation_dir` 改成自己的训练集和验证集路径，`validation_dir` 留为 `null` 时自动划分。
-   - **测试数据** CBCL 路径用 `test_data.test_dir`，MIT+CMU 路径用命令参数指定。
-   - **模型与预测** 特征表或模型存放位置变动时，更新两处 `feature_table_path` 和 `output_model`。单图预测前，把 `detect.image_path` 改成自己的图片路径。
+   - **训练数据** 把 `paths.train_dir` 和 `paths.validation_dir` 改成自己的训练集和验证集路径，`validation_dir` 留为 `null` 时自动划分。
+   - **测试数据** CBCL 路径用 `paths.test_dir`，MIT+CMU 路径用命令参数指定。
+   - **模型与预测** 特征表或模型存放位置变动时，更新 `paths.feature_table` 和 `paths.output_model`。单图预测前，把 `prediction.image_path` 改成自己的图片路径。
 3. **训练**：
-   ```python
-   from src.train import main
-   main(config)
+   ```sh
+   python scripts/training/run_cascade_logged.py config.json run_001
    ```
+   日志写入 `output/logs/run_001.log`，退出码写入 `run_001.exit`。
+
+   Linux/Git Bash 也可以使用 shell 版本：
+   ```sh
+   bash scripts/training/run_cascade_logged.sh python config.json run_001
+   ```
+
+   不需要日志包装时，也可以直接调用 `src.train.main(config)`。
 4. **评估**：测分类窗口选 `cbcl`，测论文的正立整图选 `mit-cmu`。
 
    ```sh
@@ -67,7 +74,7 @@ cache/                     # 可重建的中间产物
 模型路径约定：
 
 - 最终级联模型固定为 `model/cascade.npz`。
-- 训练配置的 `output_model` 省略时默认使用 `model/cascade.npz`；建议显式写出。
+- 训练配置的 `paths.output_model` 省略时默认使用 `model/cascade.npz`；建议显式写出。
 - `save_cascade` 负责在保存前创建 `model/` 目录。
 - 检测和评估用 `load_cascade` 从同一路径加载。
 - 模型文件不保存尺度参数；特征表单独放在 `cache/feature_table.npz`。
@@ -83,7 +90,7 @@ prepare_features.py
   → save_feature_table(...)       # 脚本内部
   → cache/feature_table.npz
         │
-        ├─ train.main 通过 feature_table_path 读取
+        ├─ train.main 通过 paths.feature_table 注入 feature_table_path
         └─ detect.scan_image 通过 feature_table_path 读取
 ```
 
@@ -112,7 +119,7 @@ prepare_features.py
    - 每个 24×24 patch 算两张积分图：原图和平方图。
    - 特征值 = 白区像素和 − 灰区像素和，再除以窗口标准差。
    - 训练阶段 window_scale=1；特征值组成 `样本×参与训练的特征数` 矩阵。
-   - 全量 162,336 特征 × 万级样本过大；训练配置用 `training_feature_count` 选择特征子集，矩阵只保留该子集。
+   - 全量 162,336 特征 × 万级样本过大；训练配置用 `training.feature_count` 选择特征子集，矩阵只保留该子集。
 
 4. **单层 AdaBoost**
    - 每轮选加权误差最小的“单特征 + 极性 + 阈值”弱分类器。
@@ -150,9 +157,10 @@ prepare_features.py
 
 ### 评估
 
-评估分两种口径：
+评估分三种口径：
 
-- 训练侧：`evaluate_cascade_per_window` 用 `scan_image` 的原始窗口逐窗口统计，误检率是 `FP / windows_scanned`，用于阈值校准和级联目标。
+- patch 校准：`evaluate_cascade_per_window` 对 24×24 校准 patch 批量过级联。`false_positive_rate_per_negative_window` 用负窗口作分母，用于每层阈值校准和每层验收；当 patch 上的期望误报数低于 `training.patch_gate_min_events` 时，每层验收自动改用整图扫描 FPR 的减半判据。`false_positive_rate_per_window` 保留“全部窗口作分母”的部署口径。
+- 整图扫描验收：`evaluate_cascade_on_images` 对留出的完整无脸图调用 `scan_image`（不做 NMS），统计 `通过窗口 / 扫描窗口`。`false_positive_rate_upper_bound` 按图像聚类给出置信上界，只有上界达标才停止训练。
 - 测试侧：`evaluate_detector` 用 `detect_image`（含 NMS）输出每图检测结果，再统计检出率和 ROC。
 
 ### 模块边界
@@ -186,8 +194,8 @@ prepare_features.py
 | 函数 | 作用 | 调用时机 | 输入 → 输出 |
 |---|---|---|---|
 | `load_image` | 读灰度图 | 预测 | `path` → `image` |
-| `load_training_data` | 加载训练数据 | 训练开始 | `config` → `positives, initial_negatives, validation_set, nonface_images` |
-| `load_test_set` | 加载测试集 | 评估 | `config` → `test_set` |
+| `load_training_data` | 加载训练数据 | 训练开始 | `data_config, paths_config` → `positives, initial_negatives, validation_set, scan_validation_set, nonface_images` |
+| `load_test_set` | 加载测试集 | 评估 | `test_dir, base_size=24` → `(positives, negatives)` |
 | `crop_resize` | 裁剪并缩放 | 数据准备；挖负样本 | `image, box, size` → `patch` |
 
 ### `src/train.py`
@@ -214,7 +222,9 @@ prepare_features.py
 | 函数 | 作用 | 调用时机 | 输入 → 输出 |
 |---|---|---|---|
 | `match_image_detections` | 检测框与真值匹配 | 两个评估函数内部 | `detections, ground_truth, iou_threshold` → `MatchResult` |
-| `evaluate_cascade_per_window` | 训练侧逐窗口评估 | 训练/校准/挖负样本 | `cascade, dataset, detector_config` → `Evaluation`（检出率/逐窗口误检率/误检数/窗口数） |
+| `evaluate_cascade_per_window` | patch 校准集评估（24×24 走批量路径） | 训练/校准/挖负样本 | `cascade, dataset, detector_config` → `Evaluation`（检出率/两种误检率/负窗口分组） |
+| `evaluate_cascade_on_images` | 整图扫描验证集评估 | 每层扫描验收 | `cascade, dataset, detector_config` → `Evaluation` |
+| `false_positive_rate_upper_bound` | 按图像聚类的 FPR 置信上界 | 停止判据 | `evaluation, confidence=0.95` → 上界 |
 | `evaluate_detector` | 测试侧每图评估 | 评估入口 | `cascade, dataset, detector_config` → `(detection_rate, false_positive_count, detections_by_image)` |
 | `compute_roc` | ROC 曲线 | 评估入口 | `detections_by_image, ground_truth_by_image, false_positive_counts, iou_threshold=0.5` → ROC 数据 |
 | `main` | 评估入口 | 入口 | 配置 → 指标 |
@@ -231,7 +241,7 @@ prepare_features.py
 
 - **积分图**：每张图只算一次，矩形和用四个角点；平方积分图用 int64/float64。
 - **特征枚举**：离线一次，特征表用紧凑数组，不在训练/检测时重复枚举。
-- **特征求值**：批量计算，用高级索引读取角点；训练用 `training_feature_count` 控制列数，必要时再按样本/特征分块；检测只算当前层需要的特征；窗口标准差每窗口只算一次。
+- **特征求值**：批量计算，用高级索引读取角点；训练用 `training.feature_count` 控制列数，必要时再按样本/特征分块；检测只算当前层需要的特征；窗口标准差每窗口只算一次。
 - **AdaBoost**：按特征排序 + 前缀和找阈值；排序索引复用；权重和投票向量化；正样本特征值缓存。
 - **检测**：整图积分图复用；`scan_image` 每尺度把窗口按 chunk 批量向量化求值，级联早停用存活掩码实现；`windows_scanned` 按窗口位置统计；NMS 用分数和向量化 IoU 矩阵。
 - **内存**：图像 uint8、特征矩阵 float32；全量 162,336 特征 × 万级样本约 9.3 GiB，不能直接全量 `np.stack`；不要落盘特征值矩阵；hard negatives 去重限量。
@@ -241,18 +251,24 @@ prepare_features.py
 
 ```python
 config = {
+    "paths": {...},
     "data": {...},
-    "train": {...},
+    "training": {...},
     "detector": {...},
-    "output_model": "model/cascade.npz",
+    "evaluation": {...},
+    "prediction": {...},
 }
 ```
 
-`train` 关键项：`feature_table_path`、`base_size`、`training_feature_count`（默认 40000）、`target_false_positive_rate_per_window`、`per_stage_false_positive_target`、`per_stage_detection_target`、`maximum_stage_count`、`initial_weak_classifier_count`、`maximum_weak_classifier_count`、`weak_classifier_step`、`hard_negative_batch_limit`、`negative_update_mode`、`negative_pool_limit`、`calibration_iterations`、`initial_false_positive_rate_per_window`。
+`paths` 关键项：`train_dir`、`validation_dir`、`test_dir`、`feature_table`、`output_model`。
 
-`detector` 关键项：`scale_step`、`step_base_pixels`、`min_window_pixels`、`max_window_pixels`、`iou_threshold`（NMS 阈值）、`match_iou_threshold`（评估真值匹配阈值）、`feature_table_path`。
+`data` 关键项：`base_size`、`seed`、`positive_sample_count`、`initial_negative_count`、`validation_positive_ratio`（正样本验证比例）、`validation_negative_image_count`（patch 校准图数）、`validation_negative_crops_per_image`（每图裁剪数）、`validation_scan_image_count`（整图扫描验证图数）。
 
-**评估口径**：训练侧用 `evaluate_cascade_per_window`，误检率是 `FP / windows_scanned`，用于阈值校准和级联目标；测试侧用 `evaluate_detector`（含 NMS）返回每图指标。两种口径不要混用。
+`training` 关键项：`feature_count`（默认 40000）、`max_stage_count`、`stage_detection_ratio`、`stage_false_positive_ratio`、`patch_gate_min_events`、`weak_classifier_initial_count`、`weak_classifier_max_count`、`weak_classifier_step`、`threshold_calibration_iterations`、`initial_window_false_positive_rate`、`target_window_false_positive_rate`、`false_positive_rate_confidence_level`、`hard_negative_batch_limit`、`hard_negative_per_image_limit`、`hard_negative_update_mode`、`hard_negative_pool_limit`、`hard_negative_min_count`（低于该数量时停止或补充）、`hard_negative_shortfall_action`（`stop` / `supplement` / `train`）。
+
+`detector` 关键项：`scale_step`、`step_base_pixels`、`min_window_pixels`、`max_window_pixels`、`nms_iou_threshold`（NMS 阈值）、`match_iou_threshold`（评估真值匹配阈值）。
+
+**评估口径**：patch 校准用 `evaluate_cascade_per_window`，每层验收看负窗口 FPR；整图扫描验收用 `evaluate_cascade_on_images` + `false_positive_rate_upper_bound`；测试侧用 `evaluate_detector`（含 NMS）返回每图指标。三种口径不要混用。
 
 ## 实现顺序
 
