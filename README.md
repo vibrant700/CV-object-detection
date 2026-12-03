@@ -36,7 +36,7 @@ cache/                     # 可重建的中间产物（特征表等）
 2. **配置**：`train.feature_table_path` 和 `detector.feature_table_path` 指向同一张特征表；`output_model` 默认为 `model/cascade.npz`，建议显式写出。
 
    **先检查 `config.json` 里的路径。** 按默认目录放数据时可以直接用。文件放在其他位置时，请把对应项改成自己的路径。相对路径以运行命令的目录为准，建议从仓库根目录运行。
-   - **训练数据** `data.cbcl_train_dir` 指向处理后的 CBCL `train/`。`data.face_dir`、`data.nonface_dir`、`data.annotations_path` 指向级联校准和难负样本挖掘所需的整图及标注，训练时也会读取它们。
+   - **训练数据** 把 `data.train_dir` 和 `data.validation_dir` 改成自己的训练集和验证集路径，`validation_dir` 留为 `null` 时自动划分。
    - **测试数据** CBCL 路径用 `test_data.test_dir`，MIT+CMU 路径用命令参数指定。
    - **模型与预测** 特征表或模型存放位置变动时，更新两处 `feature_table_path` 和 `output_model`。单图预测前，把 `detect.image_path` 改成自己的图片路径。
 3. **训练**：

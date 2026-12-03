@@ -1,6 +1,7 @@
 {
   "data": {
     "train_dir": "data/train",
+    "validation_dir": null,
     "base_size": 24,
     "val_ratio": 0.2,
     "seed": 42,

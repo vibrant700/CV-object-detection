@@ -230,8 +230,9 @@ def load_training_data(config):
     nonface_paths = [nonface_paths[i] for i in order]
 
     # 2. 独立验证目录固定校准样本，挖掘只扫描训练侧背景
-    if "validation_dir" in config:
-        validation_dir = Path(config["validation_dir"])
+    validation_dir = config.get("validation_dir")
+    if validation_dir is not None:
+        validation_dir = Path(validation_dir)
         validation_positive_paths = list_image_paths(validation_dir / "face")
         validation_negative_paths = list_image_paths(validation_dir / "non-face")
         if not validation_positive_paths or not validation_negative_paths:
