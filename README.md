@@ -75,8 +75,8 @@ cache/                     # 可重建的中间产物
 
 - 最终级联模型固定为 `model/cascade.npz`。
 - 训练配置的 `paths.output_model` 省略时默认使用 `model/cascade.npz`；建议显式写出。
-- `save_cascade` 负责在保存前创建 `model/` 目录。
-- 检测和评估用 `load_cascade` 从同一路径加载。
+- `model_io.save_cascade` 负责在保存前创建 `model/` 目录。
+- 检测和评估用 `model_io.load_cascade`（经 `detect.load_cascade`）从同一路径加载。
 - 模型文件不保存尺度参数；特征表单独放在 `cache/feature_table.npz`。
 - 不要把模型放到 `src/`、项目根目录或 `models/`（复数）。
 
@@ -130,7 +130,7 @@ prepare_features.py
    - 负样本集初始化为初始负样本。
    - 每层：组装“正样本 + 当前负样本” → 训练 stage → 追加到 cascade → 验证集调阈值 → 逐窗口评估检出率/误检率（不做 NMS）。
    - 该层误检不达标：增加弱分类器数量，丢掉该层重训。
-   - 总误检不达标：挖 hard negatives，更新负样本集，继续下一层。
+   - 总误检不达标：先保存模型与检查点，再用当前级联挖 hard negatives，更新负样本集，继续下一层。
    - 正样本固定；每层都是新的 AdaBoost；前几层训练好后不再修改。
 
 6. **Hard negative**
@@ -138,10 +138,18 @@ prepare_features.py
    - 裁剪并缩放到 24×24，去重、限量，作为下一层负样本。
    - 负样本可替换或与旧负样本合并；单次训练可只放内存。
 
-7. **停止与保存**
-   - 总误检达标或达到最大层数时停止。
+7. **保存顺序与停止**
+   - 每层通过验收后，先在整图扫描集上更新 FPR 指标，然后**同时**写模型 `output_model`（`autosave`）和检查点 `checkpoint_model`（`checkpoint_saved`）。
+   - 检查点包含已通过验收的级联，以及上一层累计检出率/patch FPR/整图扫描 FPR 三个标量；hard negative 池不落盘，续训时重新挖掘。检查点只包含通过的层，失败层不会被写入，因此续训时会用新的配置重训该层。
+   - 写完检查点后才判断停止：总误检上界达标或达到最大层数时停止；否则进入下一轮，先用当前级联挖掘 hard negatives，再训练下一层。
    - 保存 `base_size`、特征表版本/特征数/哈希、各层特征/阈值/alpha/stage 阈值。
    - 不保存检测时的尺度参数（`scale_step`、`step_base_pixels` 等）。
+
+8. **断点续训**
+   - 把 `training.resume_from_checkpoint` 设为 `true` 后重新运行；若检查点存在，从已通过验收的层继续训练。检查点保存于挖掘负样本之前，因此续训时会先补做该层之后的负样本挖掘，再训练下一层。
+   - `max_stage_count`、`weak_classifier_*`、`stage_*_ratio`、目标误检率、hard negative 参数等都可以改，续训会按新配置训练后续层与失败层。
+   - `base_size` 或特征表哈希与检查点不一致时会报错拒绝续训（层参数已不兼容）；`feature_count` 变化不影响已有层，只影响后续层的特征子集。
+   - 检查点文件与模型文件格式兼容，也可直接作为模型加载；续训日志会打印恢复的层数和上一轮指标。
 
 ### 预测
 
@@ -160,7 +168,7 @@ prepare_features.py
 评估分三种口径：
 
 - patch 校准：`evaluate_cascade_per_window` 对 24×24 校准 patch 批量过级联。`false_positive_rate_per_negative_window` 用负窗口作分母，用于每层阈值校准和每层验收；当 patch 上的期望误报数低于 `training.patch_gate_min_events` 时，每层验收自动改用整图扫描 FPR 的减半判据。`false_positive_rate_per_window` 保留“全部窗口作分母”的部署口径。
-- 整图扫描验收：`evaluate_cascade_on_images` 对留出的完整无脸图调用 `scan_image`（不做 NMS），统计 `通过窗口 / 扫描窗口`。`false_positive_rate_upper_bound` 按图像聚类给出置信上界，只有上界达标才停止训练。
+- 整图扫描验收：`evaluate_cascade_on_images` 对留出的完整无脸图调用 `scan_image`（不做 NMS），统计 `通过窗口 / 扫描窗口`。`false_positive_rate_upper_bound` 按图像聚类给出置信上界，只有上界达标才停止训练。进入整图扫描判据后，若某层在弱分类器加满后仍达不到减半目标，训练停止但保留该层并照常保存模型（`STOP_REASON=scan_target_unreached`），不会丢弃已训练的层。
 - 测试侧：`evaluate_detector` 用 `detect_image`（含 NMS）输出每图检测结果，再统计检出率和 ROC。
 
 ### 模块边界
@@ -169,8 +177,9 @@ prepare_features.py
 |---|---|---|
 | `data` | 图像、样本、验证/测试集、裁剪缩放 | 无 |
 | `feature` | 特征表加载、积分图、特征求值 | 无 |
-| `detect` | 模型加载、多尺度扫描、级联判断、NMS | `data`、`feature` |
-| `train` | 数据组装、AdaBoost、级联训练、负样本池 | `data`、`feature`、`detect`、`evaluate` |
+| `model_io` | 模型与断点续训检查点的序列化 | 无（numpy） |
+| `detect` | 模型加载、多尺度扫描、级联判断、NMS | `data`、`feature`、`model_io` |
+| `train` | 数据组装、AdaBoost、级联训练、负样本池 | `data`、`feature`、`model_io`、`detect`、`evaluate` |
 | `evaluate` | 测试集评估、匹配、ROC | `data`、`detect` |
 
 - `data` 无状态，不持有负样本池。
@@ -204,8 +213,16 @@ prepare_features.py
 |---|---|---|---|
 | `train_stage` | 训练单层 AdaBoost | 每层训练/重训 | `feature_matrix, labels, weak_classifier_count, feature_ids` → `stage` |
 | `collect_hard_negatives` | 挖误检负样本 | 每层后总误检未达标 | `cascade, nonface_images, detector_config, hard_negative_batch_limit` → `patches` |
-| `save_cascade` | 保存模型 | 训练结束 | `cascade, path` → 文件 |
 | `main` | 训练主循环 | 入口 | `config` → 文件 |
+
+### `src/model_io.py`
+
+| 函数 | 作用 | 调用时机 | 输入 → 输出 |
+|---|---|---|---|
+| `save_cascade` | 保存模型 | 每层通过验收；训练结束 | `cascade, path` → 文件 |
+| `load_cascade` | 加载模型 | 检测、评估 | `path` → `cascade` |
+| `save_checkpoint` | 保存断点续训状态（不含负样本池） | 每层整图扫描后 | `cascade, previous_*, path` → 文件 |
+| `load_checkpoint` | 加载断点续训状态 | 训练开始前 | `path` → `cascade, previous_*` |
 
 ### `src/detect.py`
 
@@ -260,11 +277,11 @@ config = {
 }
 ```
 
-`paths` 关键项：`train_dir`、`validation_dir`、`test_dir`、`feature_table`、`output_model`。
+`paths` 关键项：`train_dir`、`validation_dir`、`test_dir`、`feature_table`、`output_model`、`checkpoint_model`（断点续训检查点，省略时默认取 `output_model` 同名的 `.resume.npz`）。
 
 `data` 关键项：`base_size`、`seed`、`positive_sample_count`、`initial_negative_count`、`validation_positive_ratio`（正样本验证比例）、`validation_negative_image_count`（patch 校准图数）、`validation_negative_crops_per_image`（每图裁剪数）、`validation_scan_image_count`（整图扫描验证图数）。
 
-`training` 关键项：`feature_count`（默认 40000）、`max_stage_count`、`stage_detection_ratio`、`stage_false_positive_ratio`、`patch_gate_min_events`、`weak_classifier_initial_count`、`weak_classifier_max_count`、`weak_classifier_step`、`threshold_calibration_iterations`、`initial_window_false_positive_rate`、`target_window_false_positive_rate`、`false_positive_rate_confidence_level`、`hard_negative_batch_limit`、`hard_negative_per_image_limit`、`hard_negative_update_mode`、`hard_negative_pool_limit`、`hard_negative_min_count`（低于该数量时停止或补充）、`hard_negative_shortfall_action`（`stop` / `supplement` / `train`）。
+`training` 关键项：`feature_count`（默认 40000）、`resume_from_checkpoint`（为真时从检查点续训）、`max_stage_count`、`stage_detection_ratio`、`stage_false_positive_ratio`、`patch_gate_min_events`、`weak_classifier_initial_count`、`weak_classifier_max_count`、`weak_classifier_step`、`threshold_calibration_iterations`、`initial_window_false_positive_rate`、`target_window_false_positive_rate`、`false_positive_rate_confidence_level`、`hard_negative_batch_limit`、`hard_negative_per_image_limit`、`hard_negative_update_mode`、`hard_negative_pool_limit`、`hard_negative_min_count`（低于该数量时停止或补充）、`hard_negative_shortfall_action`（`stop` / `supplement` / `train`）。
 
 `detector` 关键项：`scale_step`、`step_base_pixels`、`min_window_pixels`、`max_window_pixels`、`nms_iou_threshold`（NMS 阈值）、`match_iou_threshold`（评估真值匹配阈值）。
 
@@ -279,7 +296,7 @@ config = {
 5. `train.train_stage`、`train.collect_hard_negatives`
 6. `detect.load_cascade`、`cascade_score`、`scan_image`、`detect_image`
 7. `evaluate.match_image_detections`、`evaluate_cascade_per_window`、`evaluate_detector`、`compute_roc`
-8. `train.save_cascade`、各模块 `main`
+8. `model_io.save_cascade`、各模块 `main`
 
 两条边界始终成立：
 

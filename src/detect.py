@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import data, feature
+from . import data, feature, model_io
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
 
@@ -42,35 +42,10 @@ def load_cascade(path):
 
     阶段：预测阶段或测试评估阶段的初始化。
     对象：磁盘上的模型文件 model/cascade.npz。
-    原理：将 train.save_cascade 压缩保存的元数据与逐层 AdaBoost 弱分类器参数
-          反序列化为内存中的 cascade 字典。
+    原理：将 model_io.save_cascade 压缩保存的元数据与逐层 AdaBoost 弱分类器
+          参数反序列化为内存中的 cascade 字典。
     """
-    with np.load(path) as npz:
-        stage_count = int(npz["stage_count"].item())
-        stages = [
-            {
-                "feature_ids": np.asarray(
-                    npz[f"stage_{i}_feature_ids"], dtype=np.int64
-                ),
-                "polarities": np.asarray(npz[f"stage_{i}_polarities"], dtype=np.int8),
-                "thresholds": np.asarray(
-                    npz[f"stage_{i}_thresholds"], dtype=np.float32
-                ),
-                "alphas": np.asarray(npz[f"stage_{i}_alphas"], dtype=np.float32),
-                "stage_threshold": float(npz[f"stage_{i}_threshold"].item()),
-            }
-            for i in range(stage_count)
-        ]
-
-        return {
-            "base_size": int(npz["base_size"].item()),
-            "feature_table_version": str(npz["feature_table_version"].item()),
-            "feature_table_feature_count": int(
-                npz["feature_table_feature_count"].item()
-            ),
-            "feature_table_sha256": str(npz["feature_table_sha256"].item()),
-            "stages": stages,
-        }
+    return model_io.load_cascade(path)
 
 
 # 三、级联打分与多尺度滑窗扫描
