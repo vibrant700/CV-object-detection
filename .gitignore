@@ -10,6 +10,11 @@ venv/
 /model/
 /output/
 
+# C++ 后端构建产物
+/src/cpp/*.dll
+/src/cpp/*.so
+/src/cpp/*.o
+
 # 编辑器与本地文档
 .vscode/
 .idea/
