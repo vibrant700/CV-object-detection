@@ -223,6 +223,11 @@ def scan_image(image, cascade, config):
         每层的窗口按 chunk 批量向量化求值，代替逐窗口 Python 循环；
         输出框、分数与 windows_scanned 的语义与逐窗口实现一致。
     """
+    # 0. 可选的 C++ 后端（保持窗口枚举与框语义，只把逐窗口求值放到 C++）
+    if config.get("backend") == "cpp":
+        from . import detect_cpp
+        return detect_cpp.scan_image_cpp(image, cascade, config)
+
     # 1. 加载（并缓存）特征表
     ft_path = config["feature_table_path"]
     cache_key = str(Path(ft_path).resolve())
