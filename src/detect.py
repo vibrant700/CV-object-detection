@@ -2,7 +2,7 @@
 
 框表示：box = (x, y, w, h, score)，坐标均为原图坐标。
 检测配置包含 scale_step、step_base_pixels、min_window_pixels、
-max_window_pixels、feature_table_path 和 iou_threshold。
+max_window_pixels、feature_table_path 和 nms_iou_threshold。
 
 特征由 feature 计算；图像由 data 加载。
 这是系统中唯一的多尺度实现；训练验证和 negative 收集都调用它。
@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import data, feature
+from . import data, feature, model_io
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "train.json"
 
@@ -43,35 +43,10 @@ def load_cascade(path):
 
     阶段：预测阶段或测试评估阶段的初始化。
     对象：磁盘上的模型文件 model/cascade.npz。
-    原理：将 train.save_cascade 压缩保存的元数据与逐层 AdaBoost 弱分类器参数
-          反序列化为内存中的 cascade 字典。
+    原理：将 model_io.save_cascade 压缩保存的元数据与逐层 AdaBoost 弱分类器
+          参数反序列化为内存中的 cascade 字典。
     """
-    with np.load(path) as npz:
-        stage_count = int(npz["stage_count"].item())
-        stages = [
-            {
-                "feature_ids": np.asarray(
-                    npz[f"stage_{i}_feature_ids"], dtype=np.int64
-                ),
-                "polarities": np.asarray(npz[f"stage_{i}_polarities"], dtype=np.int8),
-                "thresholds": np.asarray(
-                    npz[f"stage_{i}_thresholds"], dtype=np.float32
-                ),
-                "alphas": np.asarray(npz[f"stage_{i}_alphas"], dtype=np.float32),
-                "stage_threshold": float(npz[f"stage_{i}_threshold"].item()),
-            }
-            for i in range(stage_count)
-        ]
-
-        return {
-            "base_size": int(npz["base_size"].item()),
-            "feature_table_version": str(npz["feature_table_version"].item()),
-            "feature_table_feature_count": int(
-                npz["feature_table_feature_count"].item()
-            ),
-            "feature_table_sha256": str(npz["feature_table_sha256"].item()),
-            "stages": stages,
-        }
+    return model_io.load_cascade(path)
 
 
 # 三、级联打分与多尺度滑窗扫描
@@ -394,11 +369,12 @@ def detect_image(image, cascade, config):
         return []
 
     # 2. 提取所有框的角点坐标与面积，按分数从高到低排序
-    iou_threshold = float(config.get("iou_threshold", 0.3))
+    iou_threshold = float(
+        config.get("nms_iou_threshold", config.get("iou_threshold", 0.3))
+    )
     nested_threshold = float(config.get("nested_iou_threshold", 0.75))
     min_neighbors = max(1, int(config.get("min_neighbors", 1)))
     box_scale = float(config.get("box_scale", 1.0))
-
     arr = np.asarray(boxes, dtype=np.float64)
     x1, y1 = arr[:, 0], arr[:, 1]
     x2, y2 = x1 + arr[:, 2], y1 + arr[:, 3]
@@ -462,11 +438,13 @@ def main():
     """
     # 1. 从 configs/train.json 读取模型、图片和检测配置
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    model_path = config["output_model"]
-    image_path = config["detect"]["image_path"]
+    paths_cfg = config["paths"]
+    model_path = paths_cfg["output_model"]
+    image_path = config["prediction"]["image_path"]
     detector_config = dict(config["detector"])
-    if "angles" in config["detect"]:
-        detector_config["angles"] = config["detect"]["angles"]
+    detector_config.setdefault("feature_table_path", paths_cfg["feature_table"])
+    if "angles" in config["prediction"]:
+        detector_config["angles"] = config["prediction"]["angles"]
 
     # 2. 加载模型与灰度图，执行检测并输出最终框
     cascade = load_cascade(model_path)

@@ -1,49 +1,56 @@
 {
-  "data": {
-    "train_dir": "data/train",
+  "paths": {
+    "train_dir": "data/dataset_2/train",
     "validation_dir": null,
+    "test_dir": "data/CBCL/test",
+    "feature_table": "cache/feature_table.npz",
+    "output_model": "model/model2.npz",
+    "checkpoint_model": "model/model2.resume.npz"
+  },
+  "data": {
     "base_size": 24,
-    "val_ratio": 0.2,
     "seed": 42,
     "positive_sample_count": 5000,
-    "initial_negative_count": 5000
+    "initial_negative_count": 5000,
+    "validation_positive_ratio": 0.2,
+    "validation_negative_image_count": 2000,
+    "validation_negative_crops_per_image": 50,
+    "validation_scan_image_count": 200
   },
-  "test_data": {
-    "test_dir": "data/test"
-  },
-  "train": {
-    "feature_table_path": "cache/feature_table.npz",
-    "base_size": 24,
-    "training_feature_count": 40000,
-    "target_false_positive_rate_per_window": 0.0025,
-    "per_stage_false_positive_target": 0.5,
-    "per_stage_detection_target": 0.99,
-    "maximum_stage_count": 20,
-    "initial_weak_classifier_count": 2,
-    "maximum_weak_classifier_count": 200,
+  "training": {
+    "feature_count": 40000,
+    "resume_from_checkpoint": false,
+    "max_stage_count": 30,
+    "stage_detection_ratio": 0.99,
+    "stage_false_positive_ratio": 0.5,
+    "patch_gate_min_events": 5,
+    "weak_classifier_initial_count": 5,
+    "weak_classifier_max_count": 400,
     "weak_classifier_step": 10,
-    "hard_negative_batch_limit": 2000,
+    "threshold_calibration_iterations": 12,
+    "initial_window_false_positive_rate": 1.0,
+    "target_window_false_positive_rate": 3e-6,
+    "false_positive_rate_confidence_level": 0.95,
+    "hard_negative_batch_limit": 4000,
     "hard_negative_per_image_limit": 10,
-    "negative_update_mode": "replace",
-    "negative_pool_limit": 10000,
-    "calibration_iterations": 12,
-    "initial_false_positive_rate_per_window": 1.0
+    "hard_negative_update_mode": "replace",
+    "hard_negative_pool_limit": 4000,
+    "hard_negative_min_count": 500,
+    "hard_negative_shortfall_action": "stop"
   },
   "detector": {
-    "feature_table_path": "cache/feature_table.npz",
     "scale_step": 1.25,
     "step_base_pixels": 2.0,
     "min_window_pixels": 24,
-    "iou_threshold": 0.3,
+    "nms_iou_threshold": 0.3,
     "min_neighbors": 1,
     "match_iou_threshold": 0.5,
     "box_scale": 1.0
   },
-  "detect": {
-    "image_path": "data/test.jpg"
-  },
-  "evaluate": {
+  "evaluation": {
     "false_positive_counts": [0, 5, 10, 25, 50]
   },
-  "output_model": "model/cascade.npz"
+  "prediction": {
+    "image_path": "data/test.jpg"
+  }
 }
