@@ -9,6 +9,7 @@ max_window_pixels、feature_table_path 和 iou_threshold。
 """
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from PIL import Image
 
 from . import data, feature
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "train.json"
 
 # 按路径缓存已加载的特征表，避免多图扫描时重复读盘
 _FEATURE_TABLE_CACHE = {}
@@ -331,49 +332,116 @@ def scan_image(image, cascade, config):
 # 四、检测与非极大值抑制（NMS）
 
 
+def _scan_rotated(image, cascade, config, angle):
+    """将图像旋转指定角度后扫描，再把检出框中心逆旋转回原图坐标。"""
+    # 1. 0 度直接扫描原图
+    if angle == 0:
+        return scan_image(image, cascade, config).boxes
+
+    # 2. 绕图像中心逆时针旋转 angle 度（expand=True 避免裁剪边角人脸）
+    orig_h, orig_w = image.shape[:2]
+    pil_rot = Image.fromarray(np.asarray(image, dtype=np.uint8), mode="L").rotate(
+        angle, resample=Image.Resampling.BILINEAR, expand=True
+    )
+    rot_img = np.asarray(pil_rot, dtype=np.uint8)
+    rot_h, rot_w = rot_img.shape[:2]
+
+    # 3. 在旋转图上多尺度扫描，再将每个框的中心点逆旋转映射回原图坐标系
+    rad = math.radians(angle)
+    cos_a, sin_a = math.cos(rad), math.sin(rad)
+    mapped = []
+    for x, y, w, h, score in scan_image(rot_img, cascade, config).boxes:
+        dx = (x + w * 0.5) - rot_w * 0.5
+        dy = (y + h * 0.5) - rot_h * 0.5
+        orig_cx = orig_w * 0.5 + dx * cos_a - dy * sin_a
+        orig_cy = orig_h * 0.5 + dx * sin_a + dy * cos_a
+        mapped.append(
+            (
+                int(round(orig_cx - w * 0.5)),
+                int(round(orig_cy - h * 0.5)),
+                w,
+                h,
+                score,
+            )
+        )
+    return mapped
+
+
 def detect_image(image, cascade, config):
-    """面向用户的检测入口。
+    """面向用户的检测入口（多尺度/多角度扫描 + 群组合并 / NMS）。
 
     输入：
         image: 原始灰度图。
         cascade: 级联模型。
-        config: 检测配置，包含 iou_threshold。
+        config: 检测配置，包含 iou_threshold，以及可选的：
+                angles（检测旋转角度序列，默认 (0,)，如 (0, -25, 25) 可检测歪头人脸）、
+                min_neighbors（最少重叠候选框数，默认 1）、
+                nested_iou_threshold（嵌套小框抑制比例，默认 0.75）、
+                box_scale（输出框相对中心的缩放系数，默认 1.0）。
     输出：
         合并后的最终框列表，每个为原图坐标的 (x, y, w, h, score)。
     说明：
-        调用 scan_image 得到原始候选框，再按分数和 IoU 合并重叠框；
-        训练验证应使用 scan_image 的原始框，不使用这里的 NMS 结果。
+        支持对多个平面旋转角度扫描并映射回原图后统一做群组合并：
+        过滤掉候选框数少于 min_neighbors 的孤立误检，对组内重叠框取坐标平均，
+        同时抑制被大框高度包含的嵌套小框。
     """
-    # 1. 多尺度扫描获取全部原始候选框
-    boxes = scan_image(image, cascade, config).boxes
+    # 1. 按配置角度序列执行多尺度扫描，汇总所有原图坐标候选框
+    angles = config.get("angles", (0,))
+    boxes = []
+    for angle in angles:
+        boxes.extend(_scan_rotated(image, cascade, config, float(angle)))
     if not boxes:
         return []
 
-    # 2. 拆出所有框的角点坐标与面积，按分数从高到低排序
+    # 2. 提取所有框的角点坐标与面积，按分数从高到低排序
     iou_threshold = float(config.get("iou_threshold", 0.3))
+    nested_threshold = float(config.get("nested_iou_threshold", 0.75))
+    min_neighbors = max(1, int(config.get("min_neighbors", 1)))
+    box_scale = float(config.get("box_scale", 1.0))
+
     arr = np.asarray(boxes, dtype=np.float64)
     x1, y1 = arr[:, 0], arr[:, 1]
     x2, y2 = x1 + arr[:, 2], y1 + arr[:, 3]
     areas = arr[:, 2] * arr[:, 3]
     order = np.argsort(-arr[:, 4])
 
-    # 3. 贪心 NMS：每次保留当前最高分框，删除与其 IoU > iou_threshold 的重叠框
+    # 3. 贪心群组合并：按 IoU 聚拢同尺度重叠框取均值，同时抑制被大框包含的嵌套小框
     keep = []
     while order.size > 0:
         idx = int(order[0])
-        rest = order[1:]
-        keep.append(boxes[idx])
-
         inter_w = np.maximum(
-            0.0, np.minimum(x2[idx], x2[rest]) - np.maximum(x1[idx], x1[rest])
+            0.0, np.minimum(x2[idx], x2[order]) - np.maximum(x1[idx], x1[order])
         )
         inter_h = np.maximum(
-            0.0, np.minimum(y2[idx], y2[rest]) - np.maximum(y1[idx], y1[rest])
+            0.0, np.minimum(y2[idx], y2[order]) - np.maximum(y1[idx], y1[order])
         )
         inter = inter_w * inter_h
-        iou = inter / (areas[idx] + areas[rest] - inter)
+        iou = inter / (areas[idx] + areas[order] - inter)
+        containment = inter / np.minimum(areas[idx], areas[order])
 
-        order = rest[iou <= iou_threshold]
+        cluster = order[iou > iou_threshold]
+        order = order[(iou <= iou_threshold) & (containment <= nested_threshold)]
+
+        if cluster.size < min_neighbors:
+            continue
+
+        # 对组内重叠框取坐标平均，保留最高分作为该组置信度
+        mean_x, mean_y, mean_w, mean_h = arr[cluster, :4].mean(axis=0)
+        if box_scale != 1.0:
+            new_w, new_h = mean_w * box_scale, mean_h * box_scale
+            mean_x += (mean_w - new_w) * 0.5
+            mean_y += (mean_h - new_h) * 0.5
+            mean_w, mean_h = new_w, new_h
+
+        keep.append(
+            (
+                int(round(mean_x)),
+                int(round(mean_y)),
+                int(round(mean_w)),
+                int(round(mean_h)),
+                float(arr[idx, 4]),
+            )
+        )
 
     return keep
 
@@ -392,16 +460,16 @@ def main():
         预测需要模型 + 特征表；用 data.load_image 读取图片，
         load_cascade 加载模型，调用 detect_image 输出最终框。
     """
-    # 1. 从项目根目录的 config.json 读取模型、图片和检测配置
+    # 1. 从 configs/train.json 读取模型、图片和检测配置
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     model_path = config["output_model"]
     image_path = config["detect"]["image_path"]
-    detector_config = config["detector"]
+    detector_config = dict(config["detector"])
+    if "angles" in config["detect"]:
+        detector_config["angles"] = config["detect"]["angles"]
 
     # 2. 加载模型与灰度图，执行检测并输出最终框
     cascade = load_cascade(model_path)
     image = data.load_image(image_path)
-    boxes = detect_image(image, cascade, detector_config)
-    print(f"检测到 {len(boxes)} 个人脸框：{boxes}")
     boxes = detect_image(image, cascade, detector_config)
     print(f"检测到 {len(boxes)} 个人脸框：{boxes}")

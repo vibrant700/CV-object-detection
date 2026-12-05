@@ -16,7 +16,7 @@ import numpy as np
 
 from . import data, detect, feature
 
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
+CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "train.json"
 MIT_CMU_FALSE_POSITIVE_COUNTS = (10, 31, 50, 65, 78, 95, 167, 422)
 
 

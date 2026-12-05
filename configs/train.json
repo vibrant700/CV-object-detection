@@ -35,7 +35,9 @@
     "step_base_pixels": 2.0,
     "min_window_pixels": 24,
     "iou_threshold": 0.3,
-    "match_iou_threshold": 0.5
+    "min_neighbors": 1,
+    "match_iou_threshold": 0.5,
+    "box_scale": 1.0
   },
   "detect": {
     "image_path": "data/test.jpg"

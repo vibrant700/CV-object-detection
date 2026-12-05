@@ -1,0 +1,22 @@
+{
+  "test_data": {
+    "test_dir": "data/test"
+  },
+  "detector": {
+    "feature_table_path": "cache/feature_table.npz",
+    "scale_step": 1.25,
+    "step_base_pixels": 2.0,
+    "min_window_pixels": 24,
+    "iou_threshold": 0.3,
+    "min_neighbors": 2,
+    "match_iou_threshold": 0.5,
+    "box_scale": 0.68
+  },
+  "detect": {
+    "image_path": "data/test.jpg"
+  },
+  "evaluate": {
+    "false_positive_counts": [10, 31, 50, 65, 78, 95, 167, 422]
+  },
+  "output_model": "model/model2.npz"
+}
