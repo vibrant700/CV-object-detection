@@ -12,13 +12,15 @@ src/
 ├── feature.py    # 特征表加载、积分图、特征求值
 ├── train.py      # 单层 AdaBoost、级联训练、负样本收集
 ├── detect.py     # 模型加载、多尺度检测、NMS
-└── evaluate.py   # 框匹配、检出率/误检率、ROC
+├── evaluate.py   # 框匹配、检出率/误检率、ROC
+└── demo/         # 本地演示服务和静态页面
 scripts/
 └── features/
     └── prepare_features.py   # 离线生成特征表
 data/                      # 训练/验证/测试数据
 model/                     # 模型产物（与 src 同级）
 cache/                     # 可重建的中间产物（特征表等）
+output/demo_videos/        # 带检测框的演示视频
 ```
 
 ## 目的
@@ -60,6 +62,22 @@ cache/                     # 可重建的中间产物（特征表等）
 
    从仓库根目录运行，按本机替换图片和标注路径。需要时加 `--model` 指定权重，或加 `--config` 指定配置。整图结果默认写入 `output/evaluation/mit_cmu/`，可用 `--output-dir` 改路径。
 5. **预测**：`src/detect.py::main`。
+
+## 实时演示
+
+将本组训练的权重 `model2.npz` 放到 `model/`。权重需单独准备，路径不同时修改 `configs/demo.json` 的 `paths.output_model`。
+
+```sh
+python -m pip install -r src/demo/requirements.txt
+python -m src.demo.server
+```
+
+在仓库根目录运行上述命令后，打开 [本地演示](http://127.0.0.1:8765)。
+
+- **示例**直接播放 `output/demo_videos/` 里随仓库提供的「客厅观赛」和「多场景合集」，检测框已写入视频。
+- **上传 / 摄像头**使用本组从零训练的 Viola–Jones 级联模型实时检测。自定义示例目录可修改 `configs/demo.json` 的 `paths.sample_videos`。
+
+电脑上有 `g++` 时，运行 `python scripts/build_cpp_backend.py` 并重启服务，启用 C++ 加速。未构建时自动用 NumPy。
 
 ## MIT+CMU 评测结果（`model2.npz`）
 
