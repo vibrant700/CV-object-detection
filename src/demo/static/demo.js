@@ -252,7 +252,6 @@ function updateSourcePanels() {
   }
   const showingSample = mode === "sample";
   overlay.hidden = showingSample;
-  get("sample-summary").hidden = !showingSample || !samples.length;
   get("live-results").hidden = showingSample;
 }
 

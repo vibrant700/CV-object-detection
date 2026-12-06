@@ -118,8 +118,6 @@ button:disabled { color: var(--muted); opacity: .5; cursor: default; }
 .sample-thumbnail { width: 77px; aspect-ratio: 16 / 9; flex: none; border-radius: 7px; background: var(--line); object-fit: cover; }
 .sample-name { flex: 1; overflow-wrap: anywhere; font-size: 13px; line-height: 1.4; font-weight: 590; }
 .sample-card::after { width: 0; height: 0; margin-right: 4px; border-block: 4px solid transparent; border-inline-start: 6px solid currentColor; opacity: .55; content: ""; }
-.source-panel .sample-summary { display: flex; align-items: center; gap: 5px; margin: 11px 0 0; padding: 8px 9px; border-radius: 8px; color: var(--teal); background: var(--teal-mist); font-size: 12px; }
-.sample-summary .icon { width: 14px; height: 14px; }
 .action-button { display: flex; width: 100%; min-height: 40px; align-items: center; justify-content: center; gap: 7px; padding: 7px 12px; border: 0; border-radius: 8px; color: var(--paper); background: #000; font-size: 13px; font-weight: 550; box-shadow: 0 1px 2px #0002; }
 .action-button:hover { background: #2b2a2d; }
 .action-button .icon { width: 16px; height: 16px; }
