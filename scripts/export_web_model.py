@@ -1,7 +1,6 @@
-"""导出纯前端 GitHub Pages 所需的紧凑模型 JSON 与示例视频封面。"""
+"""导出纯前端 GitHub Pages（docs/）所需的紧凑模型 JSON 与示例视频封面。"""
 
 import json
-import shutil
 from pathlib import Path
 
 import cv2
@@ -13,8 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCS_DIR = ROOT / "docs"
 MODEL_PATH = ROOT / "model" / "model2.npz"
 FT_PATH = ROOT / "cache" / "feature_table.npz"
-STATIC_SRC = ROOT / "src" / "demo" / "static"
-SAMPLES_SRC = ROOT / "output" / "demo_videos"
 
 
 # 一、导出紧凑级联模型
@@ -72,58 +69,47 @@ def export_model(model_path, feature_table_path, out_path):
     return out_path.stat().st_size
 
 
-# 二、复制静态资源与示例视频
+# 二、扫描 docs/samples 生成封面与清单
 
 
-def export_assets():
-    """复制前端样式/图标与示例视频，并生成示例视频封面图。"""
-    (DOCS_DIR / "assets").mkdir(parents=True, exist_ok=True)
-    (DOCS_DIR / "samples").mkdir(parents=True, exist_ok=True)
-
-    for name in ("demo.css", "mascot.js"):
-        shutil.copy2(STATIC_SRC / name, DOCS_DIR / name)
-    shutil.copy2(
-        STATIC_SRC / "assets" / "yellow-smiley.png",
-        DOCS_DIR / "assets" / "yellow-smiley.png",
-    )
-
+def refresh_samples():
+    """扫描 docs/samples/*.mp4，生成或更新封面图并返回前端清单。"""
+    samples_dir = DOCS_DIR / "samples"
+    samples_dir.mkdir(parents=True, exist_ok=True)
     samples_meta = []
-    if SAMPLES_SRC.is_dir():
-        for video_path in sorted(SAMPLES_SRC.glob("*.mp4"), key=lambda p: p.name.casefold()):
-            dst_video = DOCS_DIR / "samples" / video_path.name
-            shutil.copy2(video_path, dst_video)
 
-            poster_name = f"{video_path.stem}.jpg"
-            cap = cv2.VideoCapture(str(video_path))
-            ok, frame = cap.read()
-            cap.release()
-            if ok:
-                h, w = frame.shape[:2]
-                longest = max(w, h)
-                if longest > 384:
-                    scale = 384 / longest
-                    frame = cv2.resize(
-                        frame,
-                        (max(1, round(w * scale)), max(1, round(h * scale))),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
-                if ok_enc:
-                    (DOCS_DIR / "samples" / poster_name).write_bytes(buf.tobytes())
+    for video_path in sorted(samples_dir.glob("*.mp4"), key=lambda p: p.name.casefold()):
+        poster_name = f"{video_path.stem}.jpg"
+        cap = cv2.VideoCapture(str(video_path))
+        ok, frame = cap.read()
+        cap.release()
+        if ok:
+            h, w = frame.shape[:2]
+            longest = max(w, h)
+            if longest > 384:
+                scale = 384 / longest
+                frame = cv2.resize(
+                    frame,
+                    (max(1, round(w * scale)), max(1, round(h * scale))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            ok_enc, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+            if ok_enc:
+                (samples_dir / poster_name).write_bytes(buf.tobytes())
 
-            samples_meta.append(
-                {
-                    "name": video_path.name,
-                    "url": f"samples/{video_path.name}",
-                    "posterUrl": f"samples/{poster_name}",
-                }
-            )
+        samples_meta.append(
+            {
+                "name": video_path.name,
+                "url": f"samples/{video_path.name}",
+                "posterUrl": f"samples/{poster_name}",
+            }
+        )
     return samples_meta
 
 
 def main():
     size = export_model(MODEL_PATH, FT_PATH, DOCS_DIR / "model" / "model2.json")
-    samples = export_assets()
+    samples = refresh_samples()
     manifest = {
         "modelUrl": "model/model2.json",
         "maxWidth": 480,
@@ -142,7 +128,7 @@ def main():
     (DOCS_DIR / "config.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"Exported model ({size / 1024:.1f} KB) and {len(samples)} samples to {DOCS_DIR}")
+    print(f"Exported model ({size / 1024:.1f} KB) and {len(samples)} samples in {DOCS_DIR}")
 
 
 if __name__ == "__main__":
