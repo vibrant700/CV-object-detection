@@ -8,7 +8,7 @@ venv/
 /data/
 /cache/
 /model/
-/output/
+/demo/
 
 # C++ 后端构建产物
 /src/cpp/*.dll
