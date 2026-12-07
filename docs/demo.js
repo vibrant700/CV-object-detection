@@ -17,6 +17,11 @@ const progress = get("progress");
 const notice = get("source-notice");
 const detectionError = get("detection-error");
 
+const SAMPLE_TITLES = {
+  "four_people_watchTV.mp4": "客厅观赛",
+  "mixed_six_video.mp4": "多场景合集",
+};
+
 let mode = "sample";
 let samples = [];
 let selectedSample = 0;
@@ -47,16 +52,16 @@ function showEmpty(message) {
   get("stage-empty").hidden = false;
 }
 
+function formatTime(seconds) {
+  const s = Math.floor(Number.isFinite(seconds) ? seconds : 0);
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
 function setPlaybackButton(label, icon, disabled) {
   playback.setAttribute("aria-label", label);
   playback.title = label;
   playback.firstElementChild.className = `${icon}-icon`;
   playback.disabled = disabled;
-}
-
-function formatTime(seconds) {
-  const fullSeconds = Math.floor(Number.isFinite(seconds) ? seconds : 0);
-  return `${String(Math.floor(fullSeconds / 60)).padStart(2, "0")}:${String(fullSeconds % 60).padStart(2, "0")}`;
 }
 
 function updateTransport() {
@@ -94,33 +99,33 @@ function drawBoxes() {
   if (mode === "sample") return;
   const width = stage.clientWidth;
   const height = stage.clientHeight;
-  const scale = window.devicePixelRatio || 1;
-  const pixelsWide = Math.round(width * scale);
-  const pixelsHigh = Math.round(height * scale);
-  if (overlay.width !== pixelsWide || overlay.height !== pixelsHigh) {
-    overlay.width = pixelsWide;
-    overlay.height = pixelsHigh;
+  const dpr = window.devicePixelRatio || 1;
+  const pw = Math.round(width * dpr);
+  const ph = Math.round(height * dpr);
+  if (overlay.width !== pw || overlay.height !== ph) {
+    overlay.width = pw;
+    overlay.height = ph;
   }
-  graphics.setTransform(scale, 0, 0, scale, 0, 0);
+  graphics.setTransform(dpr, 0, 0, dpr, 0, 0);
   graphics.clearRect(0, 0, width, height);
   if (!video.videoWidth || !boxes.length) return;
 
   const fit = Math.min(width / video.videoWidth, height / video.videoHeight);
-  const imageWidth = video.videoWidth * fit;
-  const imageHeight = video.videoHeight * fit;
-  const left = (width - imageWidth) / 2;
-  const top = (height - imageHeight) / 2;
+  const iw = video.videoWidth * fit;
+  const ih = video.videoHeight * fit;
+  const left = (width - iw) / 2;
+  const top = (height - ih) / 2;
+
   graphics.save();
   graphics.beginPath();
-  graphics.rect(left, top, imageWidth, imageHeight);
+  graphics.rect(left, top, iw, ih);
   graphics.clip();
-
   for (const box of boxes) {
-    const x = left + box.x * imageWidth;
-    const y = top + box.y * imageHeight;
-    const w = box.width * imageWidth;
-    const h = box.height * imageHeight;
-    const bracket = Math.min(w / 3, h / 3, 15);
+    const x = left + box.x * iw;
+    const y = top + box.y * ih;
+    const w = box.width * iw;
+    const h = box.height * ih;
+    const b = Math.min(w / 3, h / 3, 15);
     graphics.lineWidth = 3;
     graphics.strokeStyle = "#004d60";
     graphics.strokeRect(x, y, w, h);
@@ -128,24 +133,12 @@ function drawBoxes() {
     graphics.strokeStyle = "#defafe";
     graphics.strokeRect(x, y, w, h);
     graphics.beginPath();
-    graphics.moveTo(x, y + bracket);
-    graphics.lineTo(x, y);
-    graphics.lineTo(x + bracket, y);
-    graphics.moveTo(x + w - bracket, y);
-    graphics.lineTo(x + w, y);
-    graphics.lineTo(x + w, y + bracket);
-    graphics.moveTo(x + w, y + h - bracket);
-    graphics.lineTo(x + w, y + h);
-    graphics.lineTo(x + w - bracket, y + h);
-    graphics.moveTo(x + bracket, y + h);
-    graphics.lineTo(x, y + h);
-    graphics.lineTo(x, y + h - bracket);
-    graphics.lineWidth = 5;
-    graphics.strokeStyle = "#004d60";
-    graphics.stroke();
-    graphics.lineWidth = 3;
-    graphics.strokeStyle = "#defafe";
-    graphics.stroke();
+    graphics.moveTo(x, y + b); graphics.lineTo(x, y); graphics.lineTo(x + b, y);
+    graphics.moveTo(x + w - b, y); graphics.lineTo(x + w, y); graphics.lineTo(x + w, y + b);
+    graphics.moveTo(x + w, y + h - b); graphics.lineTo(x + w, y + h); graphics.lineTo(x + w - b, y + h);
+    graphics.moveTo(x + b, y + h); graphics.lineTo(x, y + h); graphics.lineTo(x, y + h - b);
+    graphics.lineWidth = 5; graphics.strokeStyle = "#004d60"; graphics.stroke();
+    graphics.lineWidth = 3; graphics.strokeStyle = "#defafe"; graphics.stroke();
   }
   graphics.restore();
 }
@@ -169,7 +162,7 @@ function resetMedia() {
   cameraRequest += 1;
   openingCamera = false;
   video.pause();
-  if (stream) stream.getTracks().forEach((track) => track.stop());
+  if (stream) stream.getTracks().forEach((t) => t.stop());
   stream = null;
   video.srcObject = null;
   video.removeAttribute("src");
@@ -185,14 +178,11 @@ function loadSample() {
   resetMedia();
   const sample = samples[selectedSample];
   previewTitle.textContent = sample?.title || "示例视频";
-  [...sampleList.children].forEach((button, index) => {
-    if (button instanceof HTMLButtonElement) button.setAttribute("aria-pressed", String(index === selectedSample));
+  [...sampleList.children].forEach((btn, idx) => {
+    if (btn instanceof HTMLButtonElement) btn.setAttribute("aria-pressed", String(idx === selectedSample));
   });
   if (!sample) {
-    const message = infoError ? "无法加载示例视频"
-      : ready ? "还没有示例视频，可切换到上传或摄像头"
-      : "正在加载示例视频";
-    showEmpty(message);
+    showEmpty(infoError ? "无法加载示例视频" : ready ? "暂无示例视频，可切换到上传或摄像头" : "正在加载示例视频");
     return;
   }
   showEmpty("正在加载示例视频");
@@ -204,34 +194,34 @@ function loadSample() {
 
 function renderSampleList() {
   if (!samples.length) {
-    const message = document.createElement("p");
-    message.className = "sample-list-message";
-    message.textContent = "暂无示例视频";
-    sampleList.replaceChildren(message);
+    const p = document.createElement("p");
+    p.className = "sample-list-message";
+    p.textContent = "暂无示例视频";
+    sampleList.replaceChildren(p);
     return;
   }
-  sampleList.replaceChildren(...samples.map((sample, index) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "sample-card";
-    button.setAttribute("aria-pressed", String(index === selectedSample));
-    const image = document.createElement("img");
-    image.className = "sample-thumbnail";
-    image.alt = "";
-    image.src = sample.posterUrl;
-    const label = document.createElement("span");
-    label.className = "sample-name";
-    label.textContent = sample.title;
-    button.append(image, label);
-    button.addEventListener("click", () => {
-      if (selectedSample !== index || video.error) {
-        selectedSample = index;
+  sampleList.replaceChildren(...samples.map((sample, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sample-card";
+    btn.setAttribute("aria-pressed", String(idx === selectedSample));
+    const img = document.createElement("img");
+    img.className = "sample-thumbnail";
+    img.alt = "";
+    img.src = sample.posterUrl;
+    const span = document.createElement("span");
+    span.className = "sample-name";
+    span.textContent = sample.title;
+    btn.append(img, span);
+    btn.addEventListener("click", () => {
+      if (selectedSample !== idx || video.error) {
+        selectedSample = idx;
         notifySource();
         loadSample();
       }
       if (video.paused) void togglePlayback();
     });
-    return button;
+    return btn;
   }));
 }
 
@@ -264,8 +254,8 @@ function changeMode(next) {
   notifySource();
   updateSourcePanels();
   if (mode === "sample") loadSample();
-  if (mode === "upload") loadUpload();
-  if (mode === "camera") {
+  else if (mode === "upload") loadUpload();
+  else {
     resetMedia();
     previewTitle.textContent = "电脑摄像头";
     showEmpty("打开摄像头开始实时检测");
@@ -285,7 +275,7 @@ async function toggleCamera() {
     return;
   }
 
-  const request = ++cameraRequest;
+  const req = ++cameraRequest;
   openingCamera = true;
   updateTransport();
   notifySource("请在浏览器中允许访问摄像头。");
@@ -294,33 +284,35 @@ async function toggleCamera() {
       audio: false,
       video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
     });
-    if (request !== cameraRequest) {
-      incoming.getTracks().forEach((track) => track.stop());
+    if (req !== cameraRequest) {
+      incoming.getTracks().forEach((t) => t.stop());
       return;
     }
     stream = incoming;
-    for (const track of stream.getVideoTracks()) {
+    stream.getVideoTracks().forEach((track) => {
       track.addEventListener("ended", () => {
         if (stream !== incoming) return;
         resetMedia();
         showEmpty("摄像头已断开");
         notifySource("请重新打开摄像头。", true);
       });
-    }
+    });
     video.muted = true;
     video.srcObject = stream;
     await video.play();
-    if (request === cameraRequest) notifySource();
+    if (req === cameraRequest) notifySource();
   } catch (error) {
-    if (request !== cameraRequest) return;
+    if (req !== cameraRequest) return;
     resetMedia();
     showEmpty("无法打开摄像头");
-    const message = error.name === "NotAllowedError" ? "请允许浏览器访问摄像头后重试。"
-      : error.name === "NotFoundError" ? "没有找到可用的摄像头。"
-      : "请检查摄像头连接，或关闭正在占用摄像头的应用。";
-    notifySource(message, true);
+    notifySource(
+      error.name === "NotAllowedError" ? "请允许浏览器访问摄像头后重试。"
+        : error.name === "NotFoundError" ? "没有找到可用的摄像头。"
+        : "请检查摄像头连接，或关闭正在占用摄像头的应用。",
+      true
+    );
   } finally {
-    if (request === cameraRequest) {
+    if (req === cameraRequest) {
       openingCamera = false;
       updateTransport();
     }
@@ -351,11 +343,11 @@ function detectFrame() {
   lastFrameTime = mediaTime;
 
   const ratio = Math.min(1, maxWidth / Math.max(video.videoWidth, video.videoHeight));
-  const targetW = Math.max(1, Math.round(video.videoWidth * ratio));
-  const targetH = Math.max(1, Math.round(video.videoHeight * ratio));
-  if (frame.width !== targetW || frame.height !== targetH) {
-    frame.width = targetW;
-    frame.height = targetH;
+  const tw = Math.max(1, Math.round(video.videoWidth * ratio));
+  const th = Math.max(1, Math.round(video.videoHeight * ratio));
+  if (frame.width !== tw || frame.height !== th) {
+    frame.width = tw;
+    frame.height = th;
   }
 
   capture.drawImage(video, 0, 0, frame.width, frame.height);
@@ -383,20 +375,13 @@ function handleWorkerResult(msg) {
     if (!video.paused && !video.ended) {
       const now = performance.now();
       completionTimes.push(now);
-      completionTimes = completionTimes.filter((time) => now - time <= 2000);
+      completionTimes = completionTimes.filter((t) => now - t <= 2000);
       if (completionTimes.length > 1) {
-        const fps = (completionTimes.length - 1) * 1000 / (now - completionTimes[0]);
-        get("detection-fps").textContent = fps.toFixed(1);
+        get("detection-fps").textContent = ((completionTimes.length - 1) * 1000 / (now - completionTimes[0])).toFixed(1);
       }
     }
   }
-  if (
-    mode !== "sample" &&
-    ready &&
-    video.readyState >= 2 &&
-    !video.seeking &&
-    video.currentTime !== lastFrameTime
-  ) {
+  if (mode !== "sample" && ready && video.readyState >= 2 && !video.seeking && video.currentTime !== lastFrameTime) {
     queueMicrotask(detectFrame);
   }
 }
@@ -407,6 +392,40 @@ function tick() {
   }
   requestAnimationFrame(tick);
 }
+
+// 顶栏吉祥物眼睛跟随鼠标
+(() => {
+  const mascots = document.querySelectorAll(".mascot");
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+  let pointer = null;
+  let raf = 0;
+  const update = () => {
+    raf = 0;
+    for (const m of mascots) {
+      const b = m.getBoundingClientRect();
+      if (!pointer || reduced.matches || !b.width) {
+        m.style.removeProperty("--eye-x");
+        m.style.removeProperty("--eye-y");
+        continue;
+      }
+      const x = pointer.clientX - (b.left + b.width * 0.48);
+      const y = pointer.clientY - (b.top + b.height * 0.39);
+      const d = Math.max(Math.hypot(x, y), b.width / 2);
+      m.style.setProperty("--eye-x", `${(x / d * 3.2).toFixed(2)}px`);
+      m.style.setProperty("--eye-y", `${(y / d * 4.1).toFixed(2)}px`);
+    }
+  };
+  const queue = () => { if (!raf) raf = requestAnimationFrame(update); };
+  const reset = () => { pointer = null; queue(); };
+  window.addEventListener("pointermove", (e) => {
+    if (e.pointerType !== "mouse" || reduced.matches) return;
+    pointer = e;
+    queue();
+  }, { passive: true });
+  document.documentElement.addEventListener("pointerleave", reset);
+  window.addEventListener("blur", reset);
+  reduced.addEventListener("change", reset);
+})();
 
 for (const tab of tabs) tab.addEventListener("click", () => changeMode(tab.dataset.mode));
 fileInput.addEventListener("change", () => {
@@ -427,17 +446,17 @@ get("fullscreen").addEventListener("click", async () => {
   }
 });
 document.addEventListener("fullscreenchange", () => {
-  const fullscreen = document.fullscreenElement === monitor;
-  const label = fullscreen ? "退出全屏" : "全屏";
-  const button = get("fullscreen");
-  button.setAttribute("aria-label", label);
-  button.title = label;
-  button.querySelector("use").setAttribute("href", fullscreen ? "#i-collapse" : "#i-expand");
+  const full = document.fullscreenElement === monitor;
+  const label = full ? "退出全屏" : "全屏";
+  const btn = get("fullscreen");
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  btn.querySelector("use").setAttribute("href", full ? "#i-collapse" : "#i-expand");
 });
 
 new ResizeObserver(drawBoxes).observe(stage);
-for (const event of ["loadedmetadata", "play", "pause", "ended", "timeupdate", "durationchange", "emptied"]) {
-  video.addEventListener(event, updateTransport);
+for (const ev of ["loadedmetadata", "play", "pause", "ended", "timeupdate", "durationchange", "emptied"]) {
+  video.addEventListener(ev, updateTransport);
 }
 video.addEventListener("loadeddata", () => {
   get("stage-empty").hidden = true;
@@ -452,25 +471,15 @@ video.addEventListener("error", () => {
   notifySource(mode === "sample" ? "请尝试其他示例视频。" : "请尝试使用浏览器支持的 MP4 或 WebM 视频。", true);
 });
 window.addEventListener("pagehide", resetMedia);
-window.addEventListener("pageshow", (event) => {
-  if (!event.persisted) return;
-  if (mode === "sample") loadSample();
-  if (mode === "upload") loadUpload();
-  if (mode === "camera") showEmpty("打开摄像头开始实时检测");
-});
 
 async function loadInfo() {
   try {
     const response = await fetch("config.json");
     if (!response.ok) throw new Error("无法加载演示配置。");
     const info = await response.json();
-    const names = {
-      "four_people_watchTV.mp4": "客厅观赛",
-      "mixed_six_video.mp4": "多场景合集",
-    };
-    samples = (info.samples || []).map((sample) => ({
-      ...sample,
-      title: names[sample.name] || sample.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "),
+    samples = (info.samples || []).map((s) => ({
+      ...s,
+      title: SAMPLE_TITLES[s.name] || s.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "),
     }));
     maxWidth = info.maxWidth || 480;
 
@@ -485,13 +494,16 @@ async function loadInfo() {
       worker.onerror = (err) => reject(new Error(err.message || "检测引擎加载失败"));
     });
 
-    const modelUrl = new URL(info.modelUrl, window.location.href).href;
-    worker.postMessage({ type: "init", modelUrl, detector: info.detector });
+    worker.postMessage({
+      type: "init",
+      modelUrl: new URL(info.modelUrl, window.location.href).href,
+      detector: info.detector,
+    });
     const initInfo = await readyPromise;
 
-    const modelStatus = get("model-status");
-    modelStatus.classList.add("ready");
-    modelStatus.title = `${initInfo.model} · ${initInfo.stages} 层级联 · 浏览器本地推理`;
+    const status = get("model-status");
+    status.classList.add("ready");
+    status.title = `${initInfo.model} · ${initInfo.stages} 层级联 · 浏览器本地推理`;
     get("model-name").textContent = `Viola–Jones ${initInfo.stages} 层级联模型`;
     get("model-origin").hidden = false;
     renderSampleList();
