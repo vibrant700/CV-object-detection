@@ -1,8 +1,8 @@
 {
   "paths": {
-    "test_dir": "data/test",
-    "feature_table": "cache/feature_table.npz",
-    "output_model": "model/model2.npz"
+    "test_dir": "data/processed/cbcl/test",
+    "feature_table": "local/cache/feature_table.npz",
+    "output_model": "local/models/model2.npz"
   },
   "detector": {
     "scale_step": 1.1,
@@ -15,8 +15,5 @@
   },
   "evaluation": {
     "false_positive_counts": [10, 31, 50, 65, 78, 95, 167, 422]
-  },
-  "prediction": {
-    "image_path": "data/test.jpg"
   }
 }

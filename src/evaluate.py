@@ -622,7 +622,7 @@ def main(argv=()):
     parser.add_argument("--model", type=Path, help="覆盖配置中的模型路径")
     parser.add_argument("--images", type=Path, help="MIT+CMU 正立图解压目录")
     parser.add_argument("--annotations", type=Path, help="MIT+CMU 矩形框标注文本")
-    parser.add_argument("--output-dir", type=Path, default=Path("output/evaluation/mit_cmu"))
+    parser.add_argument("--output-dir", type=Path, default=Path("local/evaluation/mit_cmu"))
     parser.add_argument("--workers", type=int, default=1, help="整图检测进程数")
     args = parser.parse_args(argv)
     if args.test_set == "mit-cmu":

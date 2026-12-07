@@ -4,11 +4,10 @@
 检测配置包含 scale_step、step_base_pixels、min_window_pixels、
 max_window_pixels、feature_table_path 和 nms_iou_threshold。
 
-特征由 feature 计算；图像由 data 加载。
+特征由 feature 计算；模型由 model_io 加载。
 这是系统中唯一的多尺度实现；训练验证和 negative 收集都调用它。
 """
 
-import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,9 +15,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from . import data, feature, model_io
-
-CONFIG_PATH = Path(__file__).resolve().parents[1] / "configs" / "train.json"
+from . import feature, model_io
 
 # 按路径缓存已加载的特征表，避免多图扫描时重复读盘
 _FEATURE_TABLE_CACHE = {}
@@ -42,7 +39,7 @@ def load_cascade(path):
     """加载级联模型。
 
     阶段：预测阶段或测试评估阶段的初始化。
-    对象：磁盘上的模型文件 model/cascade.npz。
+    对象：磁盘上的模型文件（默认约定为 local/models/cascade.npz）。
     原理：将 model_io.save_cascade 压缩保存的元数据与逐层 AdaBoost 弱分类器
           参数反序列化为内存中的 cascade 字典。
     """
@@ -425,34 +422,3 @@ def detect_image(image, cascade, config):
         )
 
     return keep
-
-
-# 五、检测总入口
-
-
-def main():
-    """检测入口。
-
-    输入：
-        无函数参数；从配置读取模型路径、图片路径和检测配置。
-    输出：
-        无（把检测结果或可视化保存到磁盘/屏幕）。
-    说明：
-        预测需要模型 + 特征表；用 data.load_image 读取图片，
-        load_cascade 加载模型，调用 detect_image 输出最终框。
-    """
-    # 1. 从 configs/train.json 读取模型、图片和检测配置
-    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    paths_cfg = config["paths"]
-    model_path = paths_cfg["output_model"]
-    image_path = config["prediction"]["image_path"]
-    detector_config = dict(config["detector"])
-    detector_config.setdefault("feature_table_path", paths_cfg["feature_table"])
-    if "angles" in config["prediction"]:
-        detector_config["angles"] = config["prediction"]["angles"]
-
-    # 2. 加载模型与灰度图，执行检测并输出最终框
-    cascade = load_cascade(model_path)
-    image = data.load_image(image_path)
-    boxes = detect_image(image, cascade, detector_config)
-    print(f"检测到 {len(boxes)} 个人脸框：{boxes}")

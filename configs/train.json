@@ -1,11 +1,11 @@
 {
   "paths": {
-    "train_dir": "data/dataset_2/train",
+    "train_dir": "data/processed/dataset_2/train",
     "validation_dir": null,
-    "test_dir": "data/test",
-    "feature_table": "cache/feature_table.npz",
-    "output_model": "model/model2.npz",
-    "checkpoint_model": "model/model2.resume.npz"
+    "test_dir": "data/processed/cbcl/test",
+    "feature_table": "local/cache/feature_table.npz",
+    "output_model": "local/models/model2.npz",
+    "checkpoint_model": "local/models/model2.resume.npz"
   },
   "data": {
     "base_size": 24,
@@ -49,8 +49,5 @@
   },
   "evaluation": {
     "false_positive_counts": [0, 5, 10, 25, 50]
-  },
-  "prediction": {
-    "image_path": "data/test.jpg"
   }
 }

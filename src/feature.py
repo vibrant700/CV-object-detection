@@ -1,6 +1,6 @@
 """特征表加载与特征求值。
 
-特征表由 scripts/features/prepare_features.py 离线生成；本模块负责加载和运行时求值。
+特征表由 scripts/prepare_features.py 离线生成；本模块负责加载和运行时求值。
 
 表项格式：
     {"rects": [(x1, y1, x2, y2), ...], "signs": [+1, -1, ...]}
@@ -74,7 +74,7 @@ def load_feature_table(path):
     """从磁盘加载离线生成的特征几何表。
 
     阶段：训练开始或检测首次扫描前调用一次。
-    对象：cache/feature_table.npz。
+    对象：local/cache/feature_table.npz。
     输入：
         path: 特征表文件路径。
     输出：
@@ -88,7 +88,7 @@ def load_feature_table_metadata(path):
     """读取特征表的元信息。
 
     阶段：训练开始组装级联模型元数据时调用。
-    对象：cache/feature_table.npz。
+    对象：local/cache/feature_table.npz。
     输入：
         path: 特征表文件路径。
     输出：
@@ -109,34 +109,6 @@ def load_feature_table_metadata(path):
 def _rectangle_sum(integral, x1, y1, x2, y2):
     """利用积分图四角公式 O(1) 计算矩形 [x1, x2) × [y1, y2) 的像素和。"""
     return integral[y2, x2] - integral[y1, x2] - integral[y2, x1] + integral[y1, x1]
-
-
-def raw_feature_value(integral, feature_spec, window_x, window_y, window_scale=1.0):
-    """计算单个 Haar 特征的原始值（未归一化）。
-
-    阶段：单特征调试验证。
-    对象：单个特征定义 {"rects": [...], "signs": [...]} 与积分图。
-    原理：将特征内的 2~4 个矩形平移到窗口位置，用积分图求白区和减灰区和。
-    输入：
-        integral: 原图积分图。
-        feature_spec: 单个特征的矩形角点与符号字典。
-        window_x, window_y: 窗口左上角坐标。
-        window_scale: 窗口相对基窗口的缩放因子。
-    输出：
-        原始特征值（整数）。
-    """
-    value = 0
-    for (x1, y1, x2, y2), sign in zip(feature_spec["rects"], feature_spec["signs"]):
-        value += sign * int(
-            _rectangle_sum(
-                integral,
-                window_x + round(x1 * window_scale),
-                window_y + round(y1 * window_scale),
-                window_x + round(x2 * window_scale),
-                window_y + round(y2 * window_scale),
-            )
-        )
-    return value
 
 
 def normalized_feature_values(feature_table, feature_ids, integral,

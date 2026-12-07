@@ -1,6 +1,6 @@
 """特征表预处理脚本（自包含）。
 
-离线枚举基窗口内全部 Haar-like 特征的矩形角点与符号，保存到 cache/feature_table.npz。
+离线枚举基窗口内全部 Haar-like 特征的矩形角点与符号，保存到 local/cache/feature_table.npz。
 不导入 src.feature；只保存几何定义与元数据，不计算也不保存任何图像特征值。
 """
 
@@ -9,9 +9,9 @@ from pathlib import Path
 
 import numpy as np
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BASE_SIZE = 24
-OUTPUT_PATH = PROJECT_ROOT / "cache" / "feature_table.npz"
+OUTPUT_PATH = PROJECT_ROOT / "local" / "cache" / "feature_table.npz"
 FORMAT_VERSION = "1"
 
 

@@ -1,10 +1,10 @@
 """带日志的训练入口（Windows/PowerShell 可直接运行）。
 
 用法：
-    python scripts/training/run_cascade_logged.py CONFIG RUN_NAME
+    python scripts/train_cascade.py CONFIG RUN_NAME
 
 日志由 src.progress 统一输出：同时写标准输出和
-output/logs/RUN_NAME.log；退出码写入 RUN_NAME.exit。
+local/logs/RUN_NAME.log；退出码写入 RUN_NAME.exit。
 """
 
 import argparse
@@ -14,7 +14,7 @@ import sys
 import traceback
 from pathlib import Path
 
-WORKSPACE = Path(__file__).resolve().parents[2]
+WORKSPACE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(WORKSPACE))
 
 import torch
@@ -48,7 +48,7 @@ def main(argv=None):
     parser.add_argument("run_name")
     args = parser.parse_args(argv)
     config_path = args.config.resolve()
-    log_dir = WORKSPACE / "output/logs"
+    log_dir = WORKSPACE / "local/logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{args.run_name}.log"
     exit_path = log_dir / f"{args.run_name}.exit"

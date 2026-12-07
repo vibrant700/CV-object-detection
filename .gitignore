@@ -8,10 +8,13 @@ venv/
 /data/raw/
 /data/processed/
 
-# 中间产物与模型
-/cache/
-/model/
-/demo/
+# 本地运行产物（feature_table.npz 需随仓库提供）
+/local/models/
+/local/logs/
+/local/evaluation/
+/local/videos/
+/local/cache/*
+!/local/cache/feature_table.npz
 
 # C++ 后端构建产物
 /src/cpp/*.dll

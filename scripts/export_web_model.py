@@ -10,8 +10,8 @@ from src import detect, feature
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS_DIR = ROOT / "docs"
-MODEL_PATH = ROOT / "model" / "model2.npz"
-FT_PATH = ROOT / "cache" / "feature_table.npz"
+MODEL_PATH = ROOT / "local" / "models" / "model2.npz"
+FT_PATH = ROOT / "local" / "cache" / "feature_table.npz"
 
 
 # 一、导出紧凑级联模型

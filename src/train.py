@@ -501,7 +501,7 @@ def main(config):
 
     输入：
         config: 训练配置字典，包含 paths、data、training、detector。
-        paths.output_model 省略时默认使用 model/cascade.npz；
+        paths.output_model 省略时默认使用 local/models/cascade.npz；
         paths.checkpoint_model 省略时默认使用 output_model 的 .resume.npz；
         training.resume_from_checkpoint 为真且检查点存在时从断点继续。
     输出：
@@ -576,7 +576,7 @@ def main(config):
     patch_gate_min_events = max(
         1, int(training_cfg.get("patch_gate_min_events", 5))
     )
-    output_model_path = paths_cfg.get("output_model", "model/cascade.npz")
+    output_model_path = paths_cfg.get("output_model", "local/models/cascade.npz")
     checkpoint_path = Path(
         paths_cfg.get("checkpoint_model")
         or Path(output_model_path).with_suffix(".resume.npz")

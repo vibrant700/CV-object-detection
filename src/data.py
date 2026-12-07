@@ -2,8 +2,8 @@
 
 所有模块通过本模块获取图像和样本：
 - train 调用 load_training_data；
-- detect 调用 load_image；
-- evaluate 调用 load_test_set。
+- evaluate 调用 load_patches；
+- 单图检测通过 load_image 读取灰度图。
 
 本模块是无状态加载器：只提供图像、样本和裁剪工具，
 不持有级联训练中的负样本池，也不感知当前级联。
@@ -201,7 +201,7 @@ def load_patches(split_dir, base_size, deduplicate=False):
     对象：包含 face/ 与 non-face/ 子目录的数据目录。
     原理：逐张读取灰度图，按需按像素内容去重，再双线性缩放到 base_size×base_size。
     输入：
-        split_dir: 数据目录（如 data/train 或 data/test）。
+        split_dir: 数据目录（如 data/processed/cbcl/train 或 data/processed/cbcl/test）。
         base_size: 目标窗口边长（默认 24）。
         deduplicate: 是否按像素内容去重。
     输出：
@@ -374,20 +374,6 @@ def load_training_data(data_config, paths_config):
         scan_validation_set,
         mining_paths,
     )
-
-
-def load_test_set(test_dir, base_size=24):
-    """加载测试集。
-
-    阶段：模型训练完成后的测试评估。
-    对象：test_dir 指向的测试目录。
-    输入：
-        test_dir: 测试目录（含 face/ 与 non-face/）。
-        base_size: 目标窗口边长。
-    输出：
-        (positives, negatives) 测试正负样本列表。
-    """
-    return load_patches(test_dir, base_size)
 
 
 def load_mit_cmu_test_set(images_dir, annotations_path):
