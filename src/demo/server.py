@@ -32,6 +32,8 @@ VIDEO_TYPES = {
 
 
 class DemoRequestHandler(WSGIRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def log_request(self, code="-", size="-"):
         if self.path == "/api/detect" and str(code) in {"200", "429"}:
             return
@@ -94,11 +96,22 @@ def _poster(path, modified_ns):
 
 
 def _decode_frame(data, max_side):
-    with Image.open(BytesIO(data), formats=["JPEG"]) as image:
-        if image.width * image.height > 16_000_000:
-            raise ValueError("帧像素超过上限")
-        image.thumbnail((max_side, max_side), Image.Resampling.BILINEAR)
-        return np.asarray(image.convert("L"))
+    buf = np.frombuffer(data, dtype=np.uint8)
+    image = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+    if image is None:
+        raise ValueError("无法解码 JPEG 视频帧")
+    height, width = image.shape[:2]
+    if height * width > 16_000_000:
+        raise ValueError("帧像素超过上限")
+    longest = max(width, height)
+    if longest > max_side:
+        scale = max_side / longest
+        image = cv2.resize(
+            image,
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            interpolation=cv2.INTER_LINEAR,
+        )
+    return image
 
 
 def _normalized_boxes(boxes, width, height):
@@ -119,6 +132,69 @@ def _normalized_boxes(boxes, width, height):
     return normalized
 
 
+def _merge_rois(boxes, width, height, pad_scale=1.45):
+    """将上一帧人脸框适度外扩并合并重叠区域，供中间帧局部扫描。"""
+    rois = []
+    for x, y, bw, bh, _ in boxes:
+        cx, cy = x + bw * 0.5, y + bh * 0.5
+        nw, nh = bw * pad_scale, bh * pad_scale
+        x1 = max(0, int(math.floor(cx - nw * 0.5)))
+        y1 = max(0, int(math.floor(cy - nh * 0.5)))
+        x2 = min(width, int(math.ceil(cx + nw * 0.5)))
+        y2 = min(height, int(math.ceil(cy + nh * 0.5)))
+        if x2 > x1 and y2 > y1:
+            rois.append([x1, y1, x2, y2])
+
+    merged = []
+    for roi in rois:
+        placed = False
+        for cur in merged:
+            if roi[0] <= cur[2] and roi[2] >= cur[0] and roi[1] <= cur[3] and roi[3] >= cur[1]:
+                cur[0] = min(cur[0], roi[0])
+                cur[1] = min(cur[1], roi[1])
+                cur[2] = max(cur[2], roi[2])
+                cur[3] = max(cur[3], roi[3])
+                placed = True
+                break
+        if not placed:
+            merged.append(roi)
+    return merged
+
+
+def _detect_with_roi(image, cascade, detector_config, roi_state, refresh_interval):
+    """周期性全图刷新 + 中间帧 ROI 局部扫描，降低视频逐帧检测耗时。"""
+    now = perf_counter()
+    need_full = (
+        refresh_interval <= 1
+        or not roi_state["boxes"]
+        or roi_state["shape"] != image.shape
+        or roi_state["frames_since_full"] >= refresh_interval - 1
+        or (now - roi_state["last_time"]) > 1.0
+    )
+    if need_full:
+        boxes = detect.detect_image(image, cascade, detector_config)
+        roi_state["boxes"] = boxes
+        roi_state["shape"] = image.shape
+        roi_state["frames_since_full"] = 0
+        roi_state["last_time"] = now
+        return boxes
+
+    height, width = image.shape[:2]
+    prev_count = len(roi_state["boxes"])
+    boxes = []
+    for x1, y1, x2, y2 in _merge_rois(roi_state["boxes"], width, height):
+        sub = image[y1:y2, x1:x2]
+        for bx, by, bw, bh, score in detect.detect_image(sub, cascade, detector_config):
+            boxes.append((bx + x1, by + y1, bw, bh, score))
+
+    roi_state["boxes"] = boxes
+    roi_state["last_time"] = now
+    roi_state["frames_since_full"] = (
+        refresh_interval if len(boxes) < prev_count else roi_state["frames_since_full"] + 1
+    )
+    return boxes
+
+
 def create_app(config_path=DEFAULT_CONFIG):
     with (ROOT / config_path).open(encoding="utf-8") as file:
         config = json.load(file)
@@ -126,6 +202,7 @@ def create_app(config_path=DEFAULT_CONFIG):
     model_name, cascade, detector_config = _load_detector(config)
     video_dir = (ROOT / config["paths"]["sample_videos"]).resolve()
     max_side = int(config["demo"]["max_input_width"])
+    roi_refresh_interval = max(1, int(config["demo"].get("roi_refresh_interval", 1)))
     if not 24 <= max_side <= 1920:
         raise ValueError("max_input_width 须在 24 至 1920 像素之间")
 
@@ -135,6 +212,7 @@ def create_app(config_path=DEFAULT_CONFIG):
         TRUSTED_HOSTS=["localhost", "127.0.0.1", "[::1]"],
     )
     detector_lock = Lock()
+    roi_state = {"boxes": [], "shape": None, "frames_since_full": 0, "last_time": 0.0}
 
     def is_sample(path):
         return (
@@ -207,7 +285,9 @@ def create_app(config_path=DEFAULT_CONFIG):
             abort(429, "检测器正在处理上一帧")
         start = perf_counter()
         try:
-            boxes = detect.detect_image(image, cascade, detector_config)
+            boxes = _detect_with_roi(
+                image, cascade, detector_config, roi_state, roi_refresh_interval
+            )
         finally:
             detector_lock.release()
         height, width = image.shape

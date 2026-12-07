@@ -2,7 +2,7 @@
   "paths": {
     "train_dir": "data/dataset_2/train",
     "validation_dir": null,
-    "test_dir": "data/CBCL/test",
+    "test_dir": "data/test",
     "feature_table": "cache/feature_table.npz",
     "output_model": "model/model2.npz",
     "checkpoint_model": "model/model2.resume.npz"

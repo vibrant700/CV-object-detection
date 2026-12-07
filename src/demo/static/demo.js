@@ -346,12 +346,16 @@ async function detectFrame() {
   const mediaTime = video.currentTime;
   lastFrameTime = mediaTime;
   const ratio = Math.min(1, maxWidth / Math.max(video.videoWidth, video.videoHeight));
-  frame.width = Math.max(1, Math.round(video.videoWidth * ratio));
-  frame.height = Math.max(1, Math.round(video.videoHeight * ratio));
+  const targetW = Math.max(1, Math.round(video.videoWidth * ratio));
+  const targetH = Math.max(1, Math.round(video.videoHeight * ratio));
+  if (frame.width !== targetW || frame.height !== targetH) {
+    frame.width = targetW;
+    frame.height = targetH;
+  }
 
   try {
     capture.drawImage(video, 0, 0, frame.width, frame.height);
-    const jpeg = await new Promise((resolve) => frame.toBlob(resolve, "image/jpeg", .85));
+    const jpeg = await new Promise((resolve) => frame.toBlob(resolve, "image/jpeg", .7));
     if (!jpeg || currentRevision !== revision) return;
     const response = await fetch("/api/detect", { method: "POST", body: jpeg });
     if (currentRevision !== revision) return;
@@ -394,6 +398,16 @@ async function detectFrame() {
     retryAt = performance.now() + 1000;
   } finally {
     busy = false;
+    if (
+      mode !== "sample" &&
+      ready &&
+      performance.now() >= retryAt &&
+      video.readyState >= 2 &&
+      !video.seeking &&
+      video.currentTime !== lastFrameTime
+    ) {
+      queueMicrotask(detectFrame);
+    }
   }
 }
 

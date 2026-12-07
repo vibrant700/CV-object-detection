@@ -8,12 +8,13 @@
     "backend": "auto",
     "scale_step": 1.25,
     "step_base_pixels": 2.0,
-    "min_window_pixels": 24,
+    "min_window_pixels": 32,
     "nms_iou_threshold": 0.3,
     "min_neighbors": 2,
     "box_scale": 1.0
   },
   "demo": {
-    "max_input_width": 640
+    "max_input_width": 640,
+    "roi_refresh_interval": 6
   }
 }

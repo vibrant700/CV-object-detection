@@ -1,0 +1,26 @@
+{
+  "modelUrl": "model/model2.json",
+  "maxWidth": 480,
+  "detector": {
+    "scale_step": 1.25,
+    "step_base_pixels": 2.0,
+    "min_window_pixels": 32,
+    "nms_iou_threshold": 0.3,
+    "nested_iou_threshold": 0.75,
+    "min_neighbors": 2,
+    "box_scale": 1.0,
+    "roi_refresh_interval": 6
+  },
+  "samples": [
+    {
+      "name": "four_people_watchTV.mp4",
+      "url": "samples/four_people_watchTV.mp4",
+      "posterUrl": "samples/four_people_watchTV.jpg"
+    },
+    {
+      "name": "mixed_six_video.mp4",
+      "url": "samples/mixed_six_video.mp4",
+      "posterUrl": "samples/mixed_six_video.jpg"
+    }
+  ]
+}

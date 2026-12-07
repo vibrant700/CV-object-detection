@@ -75,6 +75,8 @@ extern "C" VJ_API int vj_scan_scale(
     if (!c || n_y <= 0 || n_x <= 0) return 0;
 
     const int area = base_size * base_size;
+    const double d_area = static_cast<double>(area);
+    const int weak_count = c->weak_count;
     const int32_t* rects = c->rects.data();
     const int32_t* signs = c->signs.data();
     const int32_t* counts = c->counts.data();
@@ -85,30 +87,49 @@ extern "C" VJ_API int vj_scan_scale(
     const double* stage_thr = c->stage_thr.data();
     const int stage_count = c->stage_count;
 
+    // 1. 预计算当前 stride 下每个特征矩形的 4 个积分图相对偏移，避免内层重复乘法
+    std::vector<int64_t> rect_off(static_cast<size_t>(weak_count) * 16);
+    for (int k = 0; k < weak_count; ++k) {
+        const int32_t* R = rects + static_cast<size_t>(k) * 16;
+        int64_t* O = rect_off.data() + static_cast<size_t>(k) * 16;
+        const int rc = counts[k];
+        for (int r = 0; r < rc; ++r) {
+            const int64_t x1 = R[r * 4 + 0];
+            const int64_t y1 = static_cast<int64_t>(R[r * 4 + 1]) * stride;
+            const int64_t x2 = R[r * 4 + 2];
+            const int64_t y2 = static_cast<int64_t>(R[r * 4 + 3]) * stride;
+            O[r * 4 + 0] = y1 + x1;
+            O[r * 4 + 1] = y1 + x2;
+            O[r * 4 + 2] = y2 + x1;
+            O[r * 4 + 3] = y2 + x2;
+        }
+    }
+    const int64_t* rect_off_ptr = rect_off.data();
+    const int64_t win_off01 = base_size;
+    const int64_t win_off10 = static_cast<int64_t>(base_size) * stride;
+    const int64_t win_off11 = win_off10 + base_size;
+
+    // 2. 按行动态并行扫描，消除负载不均；跳过零方差纯色/旋转黑角窗口
     long long total_surv = 0;
-#pragma omp parallel for collapse(2) schedule(static) reduction(+ : total_surv)
+#pragma omp parallel for schedule(dynamic, 4) reduction(+ : total_surv)
     for (int ty = 0; ty < n_y; ++ty) {
+        const int64_t row_base = static_cast<int64_t>(ty * step) * stride;
+        const int idx_row = ty * n_x;
         for (int tx = 0; tx < n_x; ++tx) {
-            const int idx = ty * n_x + tx;
-            const int wy = ty * step;
-            const int wx = tx * step;
-            const int hy = wy + base_size;
-            const int hx = wx + base_size;
+            const int64_t base = row_base + tx * step;
+            const int32_t* iptr = integral + base;
+            const double* sptr = squared + base;
 
-            const int64_t p00 = static_cast<int64_t>(wy) * stride + wx;
-            const int64_t p01 = static_cast<int64_t>(wy) * stride + hx;
-            const int64_t p10 = static_cast<int64_t>(hy) * stride + wx;
-            const int64_t p11 = static_cast<int64_t>(hy) * stride + hx;
-
-            const int64_t sum = static_cast<int64_t>(integral[p11])
-                              - integral[p01] - integral[p10] + integral[p00];
-            const double sq = squared[p11] - squared[p01]
-                            - squared[p10] + squared[p00];
-            const double variance = static_cast<double>(area) * sq
+            const int64_t sum = static_cast<int64_t>(iptr[win_off11])
+                              - iptr[win_off01] - iptr[win_off10] + iptr[0];
+            const double sq = sptr[win_off11] - sptr[win_off01]
+                            - sptr[win_off10] + sptr[0];
+            const double variance = d_area * sq
                                   - static_cast<double>(sum) * static_cast<double>(sum);
-            const double stdv = variance > 0.0
-                ? std::sqrt(variance) / static_cast<double>(area)
-                : 0.0;
+            if (variance <= 1e-6) {
+                continue;
+            }
+            const double inv_stdv = d_area / std::sqrt(variance);
 
             float last_score = 0.0f;
             bool rejected = false;
@@ -117,25 +138,19 @@ extern "C" VJ_API int vj_scan_scale(
                 const int begin = offsets[st];
                 const int end = offsets[st + 1];
                 for (int k = begin; k < end; ++k) {
-                    const int32_t* R = rects + static_cast<int64_t>(k) * 16;
-                    const int32_t* SG = signs + static_cast<int64_t>(k) * 4;
+                    const int64_t* O = rect_off_ptr + static_cast<size_t>(k) * 16;
+                    const int32_t* SG = signs + static_cast<size_t>(k) * 4;
+                    const int rc = counts[k];
                     int64_t value = 0;
-                    for (int r = 0; r < counts[k]; ++r) {
-                        const int x1 = wx + R[r * 4 + 0];
-                        const int y1 = wy + R[r * 4 + 1];
-                        const int x2 = wx + R[r * 4 + 2];
-                        const int y2 = wy + R[r * 4 + 3];
+                    for (int r = 0; r < rc; ++r) {
                         const int64_t rect_sum =
-                            static_cast<int64_t>(integral[static_cast<int64_t>(y2) * stride + x2])
-                            - integral[static_cast<int64_t>(y1) * stride + x2]
-                            - integral[static_cast<int64_t>(y2) * stride + x1]
-                            + integral[static_cast<int64_t>(y1) * stride + x1];
+                            static_cast<int64_t>(iptr[O[r * 4 + 3]])
+                            - iptr[O[r * 4 + 1]]
+                            - iptr[O[r * 4 + 2]]
+                            + iptr[O[r * 4 + 0]];
                         value += static_cast<int64_t>(SG[r]) * rect_sum;
                     }
-                    float norm = 0.0f;
-                    if (stdv > 0.0) {
-                        norm = static_cast<float>(static_cast<double>(value) / stdv);
-                    }
+                    const float norm = static_cast<float>(static_cast<double>(value) * inv_stdv);
                     const float p = static_cast<float>(pol[k]);
                     if (p * norm < p * thr[k]) stage_score += alpha[k];
                 }
@@ -146,6 +161,7 @@ extern "C" VJ_API int vj_scan_scale(
                 last_score = stage_score;
             }
             if (!rejected) {
+                const int idx = idx_row + tx;
                 survived[idx] = 1;
                 scores[idx] = last_score;
                 ++total_surv;
