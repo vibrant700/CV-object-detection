@@ -13,16 +13,25 @@ src/
 ├── train.py      # 单层 AdaBoost、级联训练、负样本收集
 ├── detect.py     # 模型加载、多尺度检测、NMS
 ├── detect_cpp.py # 可选 C++ 扫描后端封装
-└── evaluate.py   # 框匹配、检出率/误检率、ROC
-docs/             # GitHub Pages 纯前端实时演示站（浏览器本地推理）
+├── evaluate.py   # 框匹配、检出率/误检率、ROC
+├── model_io.py   # 模型与断点续训检查点序列化
+├── gpu_backend.py # CUDA AdaBoost 后端（可选）
+├── progress.py   # 训练日志
+└── cpp/          # C++ 扫描后端源码与编译产物
 scripts/
-├── features/
-│   └── prepare_features.py   # 离线生成特征表
-├── build_cpp_backend.py      # 编译 C++ 扫描加速动态库
-└── export_web_model.py       # 导出 docs/ 前端模型与示例封面
-data/                      # 训练/验证/测试数据
-model/                     # 模型产物（与 src 同级）
-cache/                     # 可重建的中间产物（特征表等）
+├── prepare_features.py      # 离线生成特征表
+├── train_cascade.py         # 带日志的训练入口
+├── build_cpp_backend.py     # 编译 C++ 扫描加速动态库
+└── export_web_model.py      # 导出 docs/ 前端模型与示例封面
+configs/                   # 训练与评估配置
+docs/                      # GitHub Pages 纯前端实时演示站（浏览器本地推理）
+data/                      # 数据集（不入库，说明见 data/README.md）
+local/                     # 本地运行产物
+├── models/                # 最终模型与训练检查点
+├── cache/                 # 可重建的中间产物（特征表等）
+├── logs/                  # 训练日志
+├── evaluation/            # 评估结果
+└── videos/                # 检测视频
 ```
 
 ## 目的
@@ -30,9 +39,9 @@ cache/                     # 可重建的中间产物（特征表等）
 准备 CBCL 训练/测试窗口、论文使用的 MIT + CMU 正脸测试集，以及 Haar 特征表。以下命令在仓库根目录执行。
 
 1. 安装依赖。`python -m pip install numpy pillow`
-2. 将 CBCL 数据集解压到 `data/train/` 与 `data/test/`（含 `face/` 和 `non-face/` 子目录），`src/data.py` 会直接读取 `.pgm` / `.png` 并自动缩放到 24×24。
+2. 将 CBCL 数据集解压到 `data/processed/cbcl/train/` 与 `data/processed/cbcl/test/`（含 `face/` 和 `non-face/` 子目录），`src/data.py` 会直接读取 `.pgm` / `.png` 并自动缩放到 24×24。其他数据集的放置约定见 `data/README.md`。
 3. 整图测试时，解压 [MIT+CMU 原图](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)，并准备 [矩形框标注](https://vision.cs.utexas.edu/378h-spring2017/assignments/a5/A5.html)中的 `ground_truth_bboxes_face_only.txt`。
-4. 仓库已包含 Haar 特征表。需要重建时运行 `python scripts/features/prepare_features.py`。
+4. 仓库已包含 Haar 特征表。需要重建时运行 `python scripts/prepare_features.py`。
 
 ## 快速开始
 
@@ -42,28 +51,23 @@ cache/                     # 可重建的中间产物（特征表等）
    **先检查 `configs/train.json` 里的路径。** 评测配置统一放在 `configs/` 下（`eval_mit_cmu.json` / `eval_fast.json`）。按默认目录放数据时可以直接用。文件放在其他位置时，请把对应项改成自己的路径。相对路径以运行命令的目录为准，建议从仓库根目录运行。
    - **训练数据** 把 `paths.train_dir` 和 `paths.validation_dir` 改成自己的训练集和验证集路径，`validation_dir` 留为 `null` 时自动划分。
    - **测试数据** CBCL 路径用 `paths.test_dir`，MIT+CMU 路径用命令参数指定。
-   - **模型与预测** 特征表或模型存放位置变动时，更新 `paths.feature_table` 和 `paths.output_model`。单图预测前，把 `prediction.image_path` 改成自己的图片路径。
+   - **模型与路径** 特征表或模型存放位置变动时，更新 `paths.feature_table` 和 `paths.output_model`。
 3. **训练**：
    ```sh
-   python scripts/training/run_cascade_logged.py configs/train.json run_001
+   python scripts/train_cascade.py configs/train.json run_001
    ```
-   日志写入 `output/logs/run_001.log`，退出码写入 `run_001.exit`。
-
-   Linux/Git Bash 也可以使用 shell 版本：
-   ```sh
-   bash scripts/training/run_cascade_logged.sh python configs/train.json run_001
-   ```
+   日志写入 `local/logs/run_001.log`，退出码写入 `run_001.exit`。
 
    不需要日志包装时，也可以直接调用 `src.train.main(config)`。
 4. **评估**：测分类窗口选 `cbcl`，测论文的正立整图选 `mit-cmu`。
 
    ```sh
    python -m src.evaluate --test-set cbcl
-   python -m src.evaluate --test-set mit-cmu --images data/mit_cmu/images/upright --annotations data/mit_cmu/annotations/ground_truth_bboxes_face_only.txt
+   python -m src.evaluate --test-set mit-cmu --images data/raw/cmu_mit --annotations data/raw/cmu_mit/annotations.txt
    ```
 
-   从仓库根目录运行，按本机替换图片和标注路径。需要时加 `--model` 指定权重，或加 `--config` 指定配置。整图结果默认写入 `output/evaluation/mit_cmu/`，可用 `--output-dir` 改路径。
-5. **预测**：`src/detect.py::main`。
+   从仓库根目录运行，按本机替换图片和标注路径。需要时加 `--model` 指定权重，或加 `--config` 指定配置。整图结果默认写入 `local/evaluation/mit_cmu/`，可用 `--output-dir` 改路径。
+5. **预测**：直接调用 `src.detect.detect_image(image, cascade, detector_config)`。
 
 ## 实时演示（GitHub Pages）
 
@@ -81,31 +85,36 @@ cache/                     # 可重建的中间产物（特征表等）
 
 | 配置说明 | `scale_step / step / min_win` | `iou / min_neighbors / box_scale` | Recall | Precision | F1 | FP | ROC（FP ≤ 10 / 50 / 95 / 167） |
 |---|---|---|---|---|---|---|---|
-| 原基线（单框 NMS） | `1.25 / 2.0 / 24` | `0.30 / 1 / 1.00` | 30.33% | 32.29% | 31.28% | 325 | `0.0% / 3.5% / 10.2% / 16.8%` |
-| 细扫（未做框对齐对照） | `1.12 / 1.0 / 20` | `0.30 / 3 / 1.00` | 43.25% | 37.52% | 40.18% | 368 | `0.0% / 3.3% / 6.7% / 15.5%` |
-| 快速演示（`configs/eval_fast.json`） | `1.25 / 2.0 / 24` | `0.30 / 2 / 0.68` | 42.47% | **81.58%** | 55.86% | **49** | `18.4% / 42.5% / 42.5% / 42.5%` |
-| **最佳评测（`configs/eval_mit_cmu.json`）** | **`1.10 / 1.0 / 18`** | **`0.25 / 4 / 0.72`** | **75.15%** | **73.56%** | **74.35%** | **138** | **`34.6% / 60.1% / 68.9% / 75.1%`** |
+| 原基线（`configs/train.json`） | `1.25 / 2.0 / 24` | `0.30 / 1 / 1.00` | 20.16% | 27.11% | 23.12% | 277 | `0.0% / 3.3% / 9.0% / 14.1%` |
+| 细扫（未做框对齐对照） | `1.12 / 1.0 / 20` | `0.30 / 3 / 1.00` | 23.29% | 28.13% | 25.48% | 304 | `0.0% / 3.1% / 5.7% / 12.5%` |
+| 快速演示（`configs/eval_fast.json`） | `1.25 / 2.0 / 24` | `0.30 / 2 / 0.68` | 42.07% | **94.30%** | 58.19% | **13** | `32.5% / 42.1% / 42.1% / 42.1%` |
+| **最佳评测（`configs/eval_mit_cmu.json`）** | **`1.10 / 1.0 / 18`** | **`0.25 / 4 / 0.72`** | **73.97%** | **93.10%** | **82.44%** | **28** | **`60.9% / 74.0% / 74.0% / 74.0%`** |
 
-> 说明：由于训练正样本（CelebA）裁剪框包含额头与下巴，边长比 MIT+CMU 关键点紧密标注框系统性偏大（中位比值约 `1.53×`），配合 `min_neighbors` 群组坐标平均与 `box_scale` 框口径对齐后，定位 IoU 与 ROC 指标显著提升。
+> 表中指标为重构后使用当前 `model2.npz` 重新评测的结果；“细扫”行使用表中的检测参数临时组合，未单独保存为配置文件。
+>
+> 说明：由于训练正样本（CelebA）裁剪框包含额头与下巴，边长比 MIT+CMU 关键点紧密标注框系统性偏大（中位比值约 `1.53×`），配合 `min_neighbors` 群组坐标平均与 `box_scale` 框口径对齐后，精确定位与 ROC 指标明显提升。
 
 ## 文件与模型路径
 
-项目根目录固定使用以下目录（均与 `src/` 同级）：
+本地运行产物统一放在 `local/`（与 `src/` 同级）：
 
 ```
-data/                      # 训练/验证/测试数据
-model/                     # 最终模型与训练产物
-cache/                     # 可重建的中间产物
+local/
+├── models/      # 最终模型与断点续训检查点
+├── cache/       # 可重建的中间产物（特征表）
+├── logs/        # 训练日志
+├── evaluation/  # 评估结果
+└── videos/      # 检测视频
 ```
 
 模型路径约定：
 
-- 最终级联模型固定为 `model/cascade.npz`。
-- 训练配置的 `paths.output_model` 省略时默认使用 `model/cascade.npz`；建议显式写出。
-- `model_io.save_cascade` 负责在保存前创建 `model/` 目录。
+- 当前配置使用的模型是 `local/models/model2.npz`，检查点为 `local/models/model2.resume.npz`。
+- 训练配置的 `paths.output_model` 省略时默认使用 `local/models/cascade.npz`；建议显式写出。
+- `model_io.save_cascade` 负责在保存前创建目标目录。
 - 检测和评估用 `model_io.load_cascade`（经 `detect.load_cascade`）从同一路径加载。
-- 模型文件不保存尺度参数；特征表单独放在 `cache/feature_table.npz`。
-- 不要把模型放到 `src/`、项目根目录或 `models/`（复数）。
+- 模型文件不保存尺度参数；特征表单独放在 `local/cache/feature_table.npz`。
+- `local/` 下除 `cache/feature_table.npz` 外均不入库。
 
 ## 特征表与 `prepare_features.py`
 
@@ -115,7 +124,7 @@ cache/                     # 可重建的中间产物
 prepare_features.py
   → enumerate_features(24)   # 脚本内部
   → save_feature_table(...)       # 脚本内部
-  → cache/feature_table.npz
+  → local/cache/feature_table.npz
         │
         ├─ train.main 通过 paths.feature_table 注入 feature_table_path
         └─ detect.scan_image 通过 feature_table_path 读取
@@ -222,7 +231,6 @@ prepare_features.py
 | `integral_images` | 原图/平方积分图 | 训练每 patch；检测整图或每层 | `image` → `(integral, squared_integral)` |
 | `load_feature_table` | 加载特征表 | 训练开始；检测扫描前 | `path` → `feature_table` |
 | `load_feature_table_metadata` | 读取特征表元数据 | 加载特征表后校验 | `path` → `{version, base_size, feature_count, sha256}` |
-| `raw_feature_value` | 单特征原始值 | `normalized_feature_values` 内部 | `integral, feature_table, window_x, window_y, window_scale` → 原始值 |
 | `normalized_feature_values` | 批量归一化特征值 | 训练建矩阵；检测窗口 | `feature_table, feature_ids, integral, squared_integral, window_x, window_y, window_scale, base_size=24` → 一维数组 |
 
 ### `src/data.py`
@@ -231,7 +239,6 @@ prepare_features.py
 |---|---|---|---|
 | `load_image` | 读灰度图 | 预测 | `path` → `image` |
 | `load_training_data` | 加载训练数据 | 训练开始 | `data_config, paths_config` → `positives, initial_negatives, validation_set, scan_validation_set, nonface_images` |
-| `load_test_set` | 加载测试集 | 评估 | `test_dir, base_size=24` → `(positives, negatives)` |
 | `crop_resize` | 裁剪并缩放 | 数据准备；挖负样本 | `image, box, size` → `patch` |
 
 ### `src/train.py`
@@ -259,7 +266,6 @@ prepare_features.py
 | `cascade_score` | 逐层级联判断并返回分数 | `evaluate_patches` 每窗口 | `cascade, feature_evaluator` → `(accepted, score)` |
 | `scan_image` | 多尺度扫描 | `detect_image`；挖负样本 | `image, cascade, config` → `ScanResult(boxes, windows_scanned)` |
 | `detect_image` | scan_image + NMS | 用户检测；评估 | `image, cascade, config` → 最终框列表 |
-| `main` | 预测入口 | 入口 | 配置 → 结果 |
 
 ### `src/evaluate.py`
 
@@ -273,7 +279,7 @@ prepare_features.py
 | `compute_roc` | ROC 曲线 | 评估入口 | `detections_by_image, ground_truth_by_image, false_positive_counts, iou_threshold=0.5` → ROC 数据 |
 | `main` | 评估入口 | 入口 | 配置 → 指标 |
 
-### `scripts/features/prepare_features.py`
+### `scripts/prepare_features.py`
 
 | 函数 | 作用 | 调用时机 | 输入 → 输出 |
 |---|---|---|---|
@@ -300,7 +306,6 @@ config = {
     "training": {...},
     "detector": {...},
     "evaluation": {...},
-    "prediction": {...},
 }
 ```
 
@@ -316,9 +321,9 @@ config = {
 
 ## 实现顺序
 
-1. ~~`scripts/features/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`~~（已完成）
+1. ~~`scripts/prepare_features.py`（枚举 + 保存）+ `feature.load_feature_table`、`load_feature_table_metadata`~~（已完成）
 2. ~~`feature.integral_images`~~（已完成）
-3. `feature.raw_feature_value`、`feature.normalized_feature_values`
+3. `feature.normalized_feature_values`
 4. `data` 四个函数
 5. `train.train_stage`、`train.collect_hard_negatives`
 6. `detect.load_cascade`、`cascade_score`、`scan_image`、`detect_image`

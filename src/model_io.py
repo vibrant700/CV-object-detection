@@ -73,7 +73,7 @@ def save_cascade(cascade, path):
     输出：
         无（写入磁盘）。
     说明：
-        约定保存到 model/cascade.npz；保存前创建 model/ 目录（若不存在）。
+        约定保存到 local/models/cascade.npz；保存前创建目标目录（若不存在）。
         保存 base_size、特征表版本/哈希、各层参数和阈值；
         与 detect.load_cascade 使用同一格式。
     """
