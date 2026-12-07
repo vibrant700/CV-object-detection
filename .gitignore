@@ -4,9 +4,8 @@ __pycache__/
 .venv/
 venv/
 
-# 数据集（仅保留 data/README.md）
-/data/raw/
-/data/processed/
+# 数据集（全部忽略）
+/data/
 
 # 本地运行产物（feature_table.npz 需随仓库提供）
 /local/models/
@@ -27,3 +26,5 @@ venv/
 reference/
 .DS_Store
 Thumbs.db
+#展示视频
+demo/

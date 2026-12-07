@@ -25,7 +25,7 @@ scripts/
 └── export_web_model.py      # 导出 docs/ 前端模型与示例封面
 configs/                   # 训练与评估配置
 docs/                      # GitHub Pages 纯前端实时演示站（浏览器本地推理）
-data/                      # 数据集（不入库，说明见 data/README.md）
+data/                      # 数据集（全部忽略不入库，结构见下文）
 local/                     # 本地运行产物
 ├── models/                # 最终模型与训练检查点
 ├── cache/                 # 可重建的中间产物（特征表等）
@@ -39,9 +39,31 @@ local/                     # 本地运行产物
 准备 CBCL 训练/测试窗口、论文使用的 MIT + CMU 正脸测试集，以及 Haar 特征表。以下命令在仓库根目录执行。
 
 1. 安装依赖。`python -m pip install numpy pillow`
-2. 将 CBCL 数据集解压到 `data/processed/cbcl/train/` 与 `data/processed/cbcl/test/`（含 `face/` 和 `non-face/` 子目录），`src/data.py` 会直接读取 `.pgm` / `.png` 并自动缩放到 24×24。其他数据集的放置约定见 `data/README.md`。
+2. 将 CBCL 数据集解压到 `data/processed/cbcl/train/` 与 `data/processed/cbcl/test/`（含 `face/` 和 `non-face/` 子目录），`src/data.py` 会直接读取 `.pgm` / `.png` 并自动缩放到 24×24。
 3. 整图测试时，解压 [MIT+CMU 原图](https://www.cs.cmu.edu/afs/cs/project/vision/vasc/idb/images/face/frontal_images/)，并准备 [矩形框标注](https://vision.cs.utexas.edu/378h-spring2017/assignments/a5/A5.html)中的 `ground_truth_bboxes_face_only.txt`。
 4. 仓库已包含 Haar 特征表。需要重建时运行 `python scripts/prepare_features.py`。
+
+### 数据集目录约定
+
+`data/` 中的原始数据和派生训练集全部不入 Git（见 `.gitignore`），重新训练或评估前按如下结构放置：
+
+```text
+data/
+├── raw/                 # 原始下载，尽量保持上游目录结构
+│   ├── celeba/          # CelebA 原图与子集
+│   ├── caltech/         # Caltech 原图（如 Caltech-101 / 256_ObjectCategories）
+│   ├── cmu_mit/         # MIT+CMU 正立人脸测试集，含 annotations.txt
+│   └── a5/              # 作业原始数据与标注脚本
+└── processed/           # 由 raw 派生、可直接训练/评估的集合
+    ├── cbcl/
+    │   ├── train/       # face/ 与 non-face/ 的 24×24 窗口
+    │   └── test/        # face/ 与 non-face/ 的 24×24 窗口
+    ├── dataset_1/train/ # CBCL 正样本 + Caltech 负样本（gzh 划分）
+    └── dataset_2/train/ # CBCL + 外部正样本 + Caltech 子集 + 外部无脸图（configs/train.json 默认）
+```
+
+- **24×24 窗口测试**：`data/processed/cbcl/test`；
+- **整图测试**：`data/raw/cmu_mit`，标注文件为 `data/raw/cmu_mit/annotations.txt`（整图测试只保留此一份，避免重复）。
 
 ## 快速开始
 
